@@ -1,3 +1,4 @@
+import io
 import asyncio
 import logging
 import os
@@ -92,42 +93,78 @@ async def ticketpanel(ctx):
         return await ctx.send(f"I cannot find ticket category {CATEGORY_ID}. Check the category ID and my access.")
     if not staff or staff.is_default() or staff.managed:
         return await ctx.send("Choose a dedicated staff role.")
-    files = ctx.message.attachments
-    if files and (files[0].content_type not in ("image/webp","image/png","image/jpeg") or files[0].size > 8*1024**2):
-        return await ctx.send("Attach the Assistance banner (WebP, PNG or JPEG up to 8 MB).")
-    if not files and ctx.channel.permissions_for(ctx.me).read_message_history:
-        async for message in ctx.channel.history(limit=100):
-            if (message.author.id == ctx.me.id and message.attachments
-                    and message.attachments[0].filename.startswith("assistance.")):
-                files = message.attachments
-                break
-    if not files:
-        return await ctx.send("Attach the Florida Assistance banner to !ticketpanel the first time you post it here.")
-    ext = {"image/webp": "webp", "image/png": "png", "image/jpeg": "jpg"}[files[0].content_type]
-    file = await files[0].to_file(filename="assistance." + ext, description=None)
+    image = await get_banner(ctx.channel)
+    view = assistance_view()
+    if image:
+        await ctx.send(file=discord.File(io.BytesIO(image), filename=BANNER_NAME), view=view)
+    else:
+        await ctx.send(view=assistance_view(BANNER_URL))
+
+
+BANNER_URL = "https://media.discordapp.net/attachments/1584354612591337492/1585384209906667641/Assistance.png?ex=6b2ec91a&is=6b2d779a&hm=8dc95f88a97b4edb9de713647ff61193efbb6ef8970470d825f989bae7c19618&format=webp&quality=lossless"
+BANNER_NAME = "florida-assistance.webp"
+banner_data = None
+
+
+async def get_banner(channel=None):
+    global banner_data
+    if banner_data:
+        return banner_data
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6)) as session:
+            async with session.get(BANNER_URL) as response:
+                if response.status == 200 and response.content_type.startswith("image/"):
+                    banner_data = await response.read()
+                    logging.info("Florida banner loaded: %d bytes", len(banner_data))
+                    return banner_data
+    except (aiohttp.ClientError, TimeoutError):
+        pass
+    # Discord refreshes signed links when a message is fetched again.
+    source = bot.get_channel(1584354612591337492)
+    for room, original in ((source, True), (channel, False)):
+        if room is None:
+            continue
+        try:
+            around = discord.Object(id=1585384209906667641) if original else None
+            async for msg in room.history(limit=100, around=around):
+                for a in msg.attachments:
+                    if a.id == 1585384209906667641 or (
+                            msg.author.id == bot.user.id and a.filename == BANNER_NAME):
+                        banner_data = await a.read()
+                        logging.info("Florida banner restored from Discord")
+                        return banner_data
+        except discord.HTTPException:
+            continue
+    logging.warning("Could not cache Florida banner")
+    return None
+
+
+def assistance_view(url="attachment://" + BANNER_NAME):
     ui = discord.ui
-    gallery = ui.MediaGallery().add_item(media="attachment://" + file.filename)
-    request = ui.Button(label="Open Ticket", style=discord.ButtonStyle.secondary,
-                        custom_id=f"fsrp:open:{staff.id}:{category.id}")
+    def row(title, body, emoji, action):
+        control = ui.Button(style=discord.ButtonStyle.secondary, emoji=emoji,
+                            custom_id=f"fsrp:{action}:{STAFF_ID}:{CATEGORY_ID}")
+        return ui.Section(f"**{title}**\n{body}", accessory=control)
+
     card = ui.Container(
-        gallery,
+        ui.MediaGallery().add_item(media=url),
         ui.Separator(),
-        ui.TextDisplay("**How can we assist you?**\nContact the Florida State Roleplay staff team privately."),
+        ui.TextDisplay("**How can we assist you?**\nChoose a support option below. The button beside each option opens a private ticket form."),
+        row("General Support", "Server questions, technical issues, and help getting started.", "\U0001f4d6", "open"),
         ui.Separator(),
-        ui.Section("**General Support**\nGet help with server questions, technical issues, or staff concerns.",
-                   accessory=request),
-        ui.TextDisplay("-# Have your Roblox username ready. Never share passwords or login codes.")
+        row("High Rank Support", "Staff concerns and requests that need a higher rank.", "\U0001f6e1\ufe0f", "high"),
+        ui.TextDisplay("-# Staff can review closed tickets for moderation and support quality.")
     )
     view = ui.LayoutView(timeout=None)
     view.add_item(card)
-    await ctx.send(file=file, view=view)
+    return view
 
 @ticketpanel.error
 async def panel_error(ctx,error):
     if isinstance(error,commands.MissingPermissions):
         return await ctx.send("Only administrators can post this panel.")
     if isinstance(error,commands.UserInputError):
-        return await ctx.send("Use !ticketpanel with the Assistance banner attached.")
+        return await ctx.send("Use !ticketpanel.")
     logging.error("Panel failure: %s",error)
     await ctx.send("Could not post the panel. Check my channel and attachment permissions.")
 
@@ -137,8 +174,9 @@ class Request(discord.ui.Modal,title="Florida State Roleplay | Assistance"):
     notes = discord.ui.TextInput(label="Is there anything else we need to know?",required=False,
                                  style=discord.TextStyle.paragraph,max_length=512)
 
-    def __init__(self,staff,category,panel):
-        super().__init__()
+    def __init__(self,staff,category,panel,high=False):
+        self.team = "High Rank Support" if high else "General Support"
+        super().__init__(title=self.team)
         self.staff,self.category,self.panel = staff,category,panel
 
     async def on_submit(self,i):
@@ -172,13 +210,14 @@ class Request(discord.ui.Modal,title="Florida State Roleplay | Assistance"):
         except (aiohttp.ClientError,TimeoutError,ValueError,KeyError):
             result = None
         embed = details(i.user,name,self.concern.value,self.notes.value,result)
+        embed.title = "Florida State Roleplay | " + self.team
         panel = await self.panel.channel.fetch_message(self.panel.id)
         options = await branded(panel.attachments, embed)
         access = discord.PermissionOverwrite(view_channel=True,send_messages=True,read_message_history=True,attach_files=True)
         perms = {g.default_role:discord.PermissionOverwrite(view_channel=False),role:access,i.user:access,
                  g.me:discord.PermissionOverwrite(view_channel=True,send_messages=True,read_message_history=True,
                      attach_files=True,embed_links=True,manage_channels=True,manage_roles=True)}
-        ch = await g.create_text_channel(f"ticket-{i.user.id}",category=cat,topic=topic+str(role.id),overwrites=perms)
+        ch = await g.create_text_channel(f"{self.team.split()[0].lower()}-ticket-{i.user.id}",category=cat,topic=topic+str(role.id),overwrites=perms)
         try:
             await ch.send(**options,view=button("Close Ticket",f"fsrp:close:{role.id}:{i.user.id}",discord.ButtonStyle.danger))
         except discord.HTTPException:
@@ -198,8 +237,8 @@ async def on_interaction(i):
     if not key.startswith("fsrp:"):
         return
     _,action,rid,target = key.split(":")
-    if action == "open":
-        return await i.response.send_modal(Request(STAFF_ID,CATEGORY_ID,i.message))
+    if action in ("open", "high"):
+        return await i.response.send_modal(Request(STAFF_ID,CATEGORY_ID,i.message,action == "high"))
     if not (i.user.guild_permissions.administrator or i.user.get_role(int(rid))):
         return await i.response.send_message("Only staff can close tickets.",ephemeral=True)
     if i.channel.topic != f"fsrp:{target}:{rid}":
@@ -218,6 +257,7 @@ async def on_interaction(i):
 @bot.event
 async def on_ready():
     logging.info("Discord connected as %s",bot.user)
+    await get_banner()
 
 async def health(request):
     return web.Response(text="ready" if bot.is_ready() else "starting",status=200 if bot.is_ready() else 503)
