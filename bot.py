@@ -128,7 +128,8 @@ async def on_message(message):
     try:
         await message.delete()
     except discord.NotFound:
-        pass
+        # A second worker may already have consumed this command during a deploy.
+        return
     except discord.HTTPException as exc:
         logging.warning("Command deletion failed in channel %s (HTTP %s)", message.channel.id, exc.status)
     await bot.invoke(ctx)
@@ -144,12 +145,61 @@ async def ticketpanel(ctx):
         return await ctx.send(f"I cannot find ticket category {CATEGORY_ID}. Check the category ID and my access.")
     if not staff or staff.is_default() or staff.managed:
         return await ctx.send("Choose a dedicated staff role.")
+    async with panel_lock:
+        await publish_panel(ctx)
+
+
+panel_lock = asyncio.Lock()
+
+
+def is_assistance_panel(message, bot_id):
+    if (message.author.id != bot_id or message.content or message.embeds
+            or len(message.components) != 1):
+        return False
+    card = message.components[0].to_dict()
+    items = card.get("components", [])
+    return (card["type"] == 17
+            and any(item.get("content", "").startswith("**How can we assist you?**") for item in items)
+            and any(item.get("accessory", {}).get("custom_id") == f"fsrp:open:{STAFF_ID}:{CATEGORY_ID}"
+                    for item in items))
+
+
+async def publish_panel(ctx):
+    panels = []
+    if ctx.channel.permissions_for(ctx.me).read_message_history:
+        try:
+            async for msg in ctx.channel.history(limit=100):
+                if is_assistance_panel(msg, ctx.me.id):
+                    panels.append(msg)
+        except discord.Forbidden:
+            logging.warning("Cannot read panel history in %s", ctx.channel.id)
+
     image = await get_banner(ctx.channel)
-    view = assistance_view()
-    if image:
-        await ctx.send(file=discord.File(io.BytesIO(image), filename=BANNER_NAME), view=view)
-    else:
-        await ctx.send(view=assistance_view(BANNER_URL))
+    view = assistance_view() if image else assistance_view(BANNER_URL)
+    def banner_file():
+        return discord.File(io.BytesIO(image), filename=BANNER_NAME)
+
+    # Keep the pinned panel if present, otherwise refresh the newest one.
+    panels.sort(key=lambda msg: msg.pinned, reverse=True)
+    while panels:
+        current = panels.pop(0)
+        try:
+            await current.edit(view=view, attachments=[banner_file()] if image else [])
+        except discord.NotFound:
+            continue
+        for duplicate in panels:
+            if not duplicate.pinned:
+                try:
+                    await duplicate.delete()
+                except discord.NotFound:
+                    pass
+                except discord.HTTPException:
+                    logging.warning("Could not remove duplicate panel %s", duplicate.id)
+        return
+
+    # discord.py enforces nonce uniqueness across overlapping bot instances.
+    options = {"file": banner_file()} if image else {}
+    await ctx.send(view=view, nonce=str(ctx.message.id), **options)
 
 
 BANNER_URL = "https://media.discordapp.net/attachments/1584354612591337492/1585384209906667641/Assistance.png?ex=6b2ec91a&is=6b2d779a&hm=8dc95f88a97b4edb9de713647ff61193efbb6ef8970470d825f989bae7c19618&format=webp&quality=lossless"
