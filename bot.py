@@ -643,17 +643,21 @@ async def get_banner(channel=None):
 DASHBOARD_TOP = "https://images-ext-1.discordapp.net/external/SY8f34sSKGW6Jt01de-FgtmqzHzQWxvfZSFk2HH-EpA/https/config.monolithtech.cc/api/public/banners/fc386eed82cd8280/55a53ac1d6658cf760e27a4cfa3ccfa4b80aadc4aff9552a6616b23a7dfe9dd4.png?format=webp&quality=lossless"
 REGULATIONS_TOP = "https://images-ext-1.discordapp.net/external/aNv-oySSzoHZmZ6I62zObwNtyiWGQ4HiIr-7kel8Q2M/https/config.monolithtech.cc/api/public/banners/6c75c6c3c7d757dd/4e0cb2528d483ab1a6aade18c3631432b9fb93a9e1c2f3572c1a387de3830d0a.png?format=webp&quality=lossless&width=640&height=192"
 LEGACY_DASH_MENU = "florida:dashboard:menu"
-COMMUNITY_GROUP_URL = "https://www.roblox.com/communities/550341887/Florida-State-Roleplay-Main-Group-mfrpvc#!/about"
+WHITELIST_GROUP = "845446562"
+WHITELIST_URL = f"https://www.roblox.com/communities/{WHITELIST_GROUP}/Florida-State-Roleplay-Whitelisted-Team#!/about"
+WHITELIST_ROLES = {1584365867360059493, 1584365939980509184, 1584365993277259786}
+WHITELIST_TOP = DASHBOARD_TOP
+WHITELIST_ACCEPT = "florida:whitelist:"
+accepting = set()
 DASH_OPTIONS = (
     ("discord", "Discord Rules", "Read before posting in Discord."),
     ("game", "In-Game Rules", "Read before joining an ER:LC session."),
-    ("community", "Community Group", "Join our main Roblox group."),
-    ("group", "Whitelisted Group", "Temporarily unavailable."),
+    ("group", "Whitelisted Group", "Check eligibility and join the Roblox group."),
     ("notifications", "Notifications", "Choose which pings you receive."),
 )
 # Bump the version when adding options so older workers ignore the new menu.
-DASH_MENU = "florida:dashboard:menu:v2"
-DASH_MENU_IDS = {LEGACY_DASH_MENU, DASH_MENU}
+DASH_MENU = "florida:dashboard:menu:v3"
+DASH_MENU_IDS = {LEGACY_DASH_MENU, "florida:dashboard:menu:v2", DASH_MENU}
 
 DISCORD_RULES = (
     ("Nicknames", "Use your Roblox username as your Discord nickname. Department members must put their callsign first, as in \u0060[callsign] | [Roblox username]\u0060."),
@@ -696,7 +700,7 @@ def dashboard_heading(title):
 def dashboard_view():
     ui = discord.ui
     menu = ui.Select(
-        custom_id=DASH_MENU, placeholder="Rules, groups or notifications",
+        custom_id=DASH_MENU, placeholder="Rules, whitelisted group or notifications",
         options=[discord.SelectOption(label=label, value=key, description=desc, emoji=icons.get(key))
                  for key, label, desc in DASH_OPTIONS],
     )
@@ -704,7 +708,7 @@ def dashboard_view():
         ui.MediaGallery().add_item(media=art_url(DASHBOARD_TOP)),
         ui.TextDisplay(dashboard_heading("Welcome to Florida State Roleplay")),
         ui.Separator(),
-        ui.TextDisplay("Review the **Discord Rules** and **In-Game Rules**, join our **Community Group** on Roblox, or select **Notifications** to choose your pings."),
+        ui.TextDisplay("Review the **Discord Rules** and **In-Game Rules**, check your eligibility for the **Whitelisted Group**, or choose your pings under **Notifications**."),
         ui.ActionRow(menu),
         footer(),
     )
@@ -727,18 +731,9 @@ def dashboard_page(key):
         title = "In-Game Rules"
         intro = "Follow these rules during Florida State Roleplay sessions. Staff may take moderation action for violations."
         rules = GAME_RULES
-    elif key == "community":
-        title = "Community Group"
-        intro = "Open Florida State Roleplay’s main group on Roblox and select Join Community."
-        rules = ()
     else:
-        title = next(label for value, label, _ in DASH_OPTIONS if key == value)
-        intro = "This option is temporarily unavailable."
-        rules = ()
+        raise ValueError("Unknown rules page")
     card.add_item(ui.TextDisplay(dashboard_heading(title) + f"\n*{intro}*"))
-    if key == "community":
-        card.add_item(ui.ActionRow(ui.Button(label="Open Roblox Group", url=COMMUNITY_GROUP_URL,
-                                             emoji=icons.get("community"))))
     for n, (label, text) in enumerate(rules, 1):
         card.add_item(ui.Separator())
         card.add_item(ui.TextDisplay(f"\u0060{n:02d}\u0060  **__{label}__**\n{text}"))
@@ -759,8 +754,9 @@ ICON_NAMES = {
     "notifications": ("notifications",),
     "discord": ("DiscordLogo", "discord"),
     "game": ("ERLC", "RobloxLogo"),
-    "group": ("community", "people"),
-    "community": ("RobloxLogo", "community", "people"),
+    "group": ("community", "people", "RobloxLogo"),
+    "qualified": ("whitecheck", "checkmark", "check"),
+    "ineligible": ("whitecross", "cross"),
     "question": ("support", "info"),
     "report": ("Report", "reports"),
     "appeal": ("legal", "moderate"),
@@ -943,20 +939,127 @@ async def refresh_notification_menu(guild):
             logging.warning("Dashboard refresh unavailable: %s", exc.status)
 
 
+def eligible_roles(member):
+    return [role for role in member.roles if role.id in WHITELIST_ROLES]
+
+
+def whitelist_view(member, account, notice="", accepted=False):
+    ui = discord.ui
+    roles = eligible_roles(member)
+    available = [role.mention for role in member.guild.roles if role.id in WHITELIST_ROLES]
+    yes = icons.get("qualified") or "✅"
+    no = icons.get("ineligible") or "❌"
+    status = (f"{yes}  **Qualified** · {roles[-1].mention}" if roles
+              else f"{no}  **Not qualified** · You need one of the roles above.")
+    if account:
+        uid = int(account["id"])
+        name = clean(account["name"])
+        status += f"\n{yes}  **Linked** · [@{name}](https://www.roblox.com/users/{uid}/profile)"
+    else:
+        uid = 0
+        status += f"\n{no}  **Link unconfirmed** · Verify with Monolith, then reopen this menu."
+
+    row = ui.ActionRow(ui.Button(label="Join Group", emoji=icons.get("group"), url=WHITELIST_URL))
+    steps = ("1. Select **Join Group** and request to join with your linked Roblox account.\n"
+             "2. Return here and select **Accept Me**.\n"
+             "-# You need a pending request before you can be accepted.")
+    if not os.getenv("ROBLOX_API_KEY"):
+        steps = ("1. Select **Join Group** and request to join with your linked Roblox account.\n"
+                 "2. Open an Assistance ticket for staff review.\n"
+                 "-# Automatic approval is currently offline.")
+    enabled = bool(os.getenv("ROBLOX_API_KEY") and roles and uid and not accepted)
+    row.add_item(ui.Button(label="Accepted" if accepted else "Accept Me", emoji=icons.get("qualified"),
+                           style=discord.ButtonStyle.secondary, disabled=not enabled,
+                           custom_id=f"{WHITELIST_ACCEPT}{member.id}:{uid}:{WHITELIST_GROUP}"))
+    card = ui.Container(
+        ui.MediaGallery().add_item(media=art_url(WHITELIST_TOP)),
+        ui.TextDisplay(dashboard_heading("Whitelisted Roblox Group")),
+        ui.TextDisplay(f"{icons.get('group') or ''} **Who qualifies**\n"
+                       "-# You need one of these server roles\n" + (" · ".join(available) or "Staff are setting up eligible roles.")),
+        ui.Separator(),
+        ui.TextDisplay("**Your status**\n" + status + (f"\n{notice}" if notice else "")),
+        ui.Separator(),
+        ui.TextDisplay("**How to get in**\n" + steps) if not accepted else ui.TextDisplay("**Access approved**"),
+        row, footer(),
+    )
+    view = ui.LayoutView(timeout=None)
+    view.add_item(card)
+    return view, art_files(WHITELIST_TOP, FOOTER)
+
+
+async def approve_pending(member, uid):
+    # Use only the request returned for this exact Roblox user in the configured group.
+    path = f"groups/{WHITELIST_GROUP}/join-requests"
+    cloud = "https://apis.roblox.com/cloud/v2/"
+    headers = {"x-api-key": os.environ["ROBLOX_API_KEY"]}
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=7)) as session:
+        async with session.get(cloud + path, headers=headers, allow_redirects=False,
+                               params={"filter": f"user == 'users/{uid}'"}) as response:
+            if response.status != 200:
+                logging.warning("Roblox whitelist lookup HTTP %s", response.status)
+                return "Roblox couldn't check your request. Try again later or contact staff.", False
+            data = await response.json()
+        request = next((item["path"] for item in data.get("groupJoinRequests", [])
+                        if item.get("user") == f"users/{uid}"
+                        and re.fullmatch(path + r"/[0-9]+", item.get("path", ""))), None)
+        if not request:
+            return "No pending request found. If you're not already a member, request to join on Roblox first.", False
+        current = await member.guild.fetch_member(member.id)
+        if (not eligible_roles(current) or not current.get_role(VERIFIED_ID)
+                or current.nick != member.nick):
+            return "Your roles or linked profile changed. Reopen Whitelisted Group.", False
+        async with session.post(cloud + request + ":accept", headers=headers, json={},
+                                allow_redirects=False) as response:
+            if response.status == 200:
+                return "Your join request was accepted. Welcome to the group!", True
+            if response.status in (404, 409):
+                return "This request is no longer pending. Check your membership on Roblox.", False
+            logging.warning("Roblox whitelist approval HTTP %s", response.status)
+            return "Roblox couldn't approve your request. Try again later or contact staff.", False
+
+
+async def whitelist_action(i, key=None):
+    if key and (not i.message.flags.ephemeral or not key.startswith(f"{WHITELIST_ACCEPT}{i.user.id}:")):
+        return await i.response.send_message("Open Whitelisted Group from your dashboard.", ephemeral=True)
+    if i.user.id in accepting:
+        return await i.response.send_message("Your request is already being checked.", ephemeral=True)
+    accepting.add(i.user.id)
+    try:
+        await i.response.defer(ephemeral=True, thinking=not key)
+        member, account, notice, accepted = i.user, None, "", False
+        try:
+            async with asyncio.timeout(22):
+                member = await i.guild.fetch_member(i.user.id)
+                account = await linked_account(i.guild, i.user.id)
+                if key and account and eligible_roles(member):
+                    uid = int(account["id"])
+                    if key != f"{WHITELIST_ACCEPT}{member.id}:{uid}:{WHITELIST_GROUP}":
+                        notice = "Your account or group changed. Review your details before trying again."
+                    elif os.getenv("ROBLOX_API_KEY"):
+                        notice, accepted = await approve_pending(member, uid)
+        except (discord.HTTPException, aiohttp.ClientError, TimeoutError, ValueError, KeyError, TypeError) as exc:
+            logging.warning("Whitelist status unavailable (%s)", type(exc).__name__)
+            notice = "Couldn’t confirm your status. Check Roblox and try again shortly."
+        view, files = whitelist_view(member, account, notice, accepted)
+        await i.edit_original_response(view=view, attachments=files, allowed_mentions=discord.AllowedMentions.none())
+    finally:
+        accepting.discard(i.user.id)
+
+
 async def select_dashboard(i):
     values = i.data.get("values", [])
     if len(values) != 1 or values[0] not in {key for key, _, _ in DASH_OPTIONS}:
         return await i.response.send_message("Reopen the dashboard menu and select an option.", ephemeral=True)
-    if values[0] == "notifications":
-        view, files = notification_page(i.user)
+    if values[0] == "group":
+        await whitelist_action(i)
     else:
-        view, files = dashboard_page(values[0])
-    await i.response.send_message(view=view, files=files, ephemeral=True,
-                                  allowed_mentions=discord.AllowedMentions.none())
+        view, files = notification_page(i.user) if values[0] == "notifications" else dashboard_page(values[0])
+        await i.response.send_message(view=view, files=files, ephemeral=True,
+                                      allowed_mentions=discord.AllowedMentions.none())
     logging.info("Sent private dashboard page: %s", values[0])
     # Reset the selection without replacing the panel or its uploaded artwork.
     try:
-        if i.data.get("custom_id") == LEGACY_DASH_MENU:
+        if i.data.get("custom_id") != DASH_MENU:
             return await i.message.edit(view=dashboard_view(), attachments=art_files(DASHBOARD_TOP, FOOTER))
         reset = discord.ui.LayoutView.from_message(i.message, timeout=None)
         await i.message.edit(view=reset)
@@ -1740,6 +1843,8 @@ async def on_interaction(i):
         return await submit_review(i, key)
     if key.startswith(PING_PREFIX):
         return await change_notification(i, key)
+    if key.startswith(WHITELIST_ACCEPT):
+        return await whitelist_action(i, key)
     if key in DASH_MENU_IDS:
         return await select_dashboard(i)
     if not key.startswith(("fsrp:", "flmenu:")) or key.count(":") != 3:
@@ -1776,6 +1881,9 @@ async def on_ready():
     category = bot.get_channel(CATEGORY_ID)
     if category:
         g = category.guild
+        logging.info("Whitelist setup: group=%s key=%s eligible roles=%d/%d",
+                     bool(WHITELIST_GROUP), bool(os.getenv("ROBLOX_API_KEY")),
+                     sum(g.get_role(rid) is not None for rid in WHITELIST_ROLES), len(WHITELIST_ROLES))
         for rid in (VERIFIED_ID, UNVERIFIED_ID):
             role = g.get_role(rid)
             logging.info("Verification role %s available: %s, manageable: %s", rid, bool(role), bool(role and role.is_assignable() and g.me.guild_permissions.manage_roles))
