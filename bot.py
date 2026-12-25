@@ -97,8 +97,8 @@ def ticket_view(ch, member, role, name, result, title, answers, banner):
     card.add_item(profile(name, result))
     card.add_item(ui.TextDisplay("-# When this ticket closes, staff save a transcript and the bot sends you a copy by DM."))
     card.add_item(ui.ActionRow(
-        ui.Button(label="Claim",style=discord.ButtonStyle.success,custom_id="fsrp:claim:"+key),
-        ui.Button(label="Close",style=discord.ButtonStyle.danger,custom_id="fsrp:close:"+key)))
+        ui.Button(label="Claim",emoji=icons.get("claim"),style=discord.ButtonStyle.success,custom_id="fsrp:claim:"+key),
+        ui.Button(label="Close",emoji=icons.get("close"),style=discord.ButtonStyle.danger,custom_id="fsrp:close:"+key)))
     card.add_item(footer())
     view = ui.LayoutView(timeout=None)
     view.add_item(card)
@@ -695,7 +695,7 @@ def dashboard_view():
     ui = discord.ui
     menu = ui.Select(
         custom_id=DASH_MENU, placeholder="Rules, whitelisted group or notifications",
-        options=[discord.SelectOption(label=label, value=key, description=desc)
+        options=[discord.SelectOption(label=label, value=key, description=desc, emoji=icons.get(key))
                  for key, label, desc in DASH_OPTIONS],
     )
     card = ui.Container(
@@ -739,6 +739,72 @@ def dashboard_page(key):
     return view, art_files(*art)
 
 
+NOTIFICATIONS_TOP = "https://media.discordapp.net/attachments/1584354612591337492/1585385020166639838/Notifications.png?ex=6b2ec9db&is=6b2d785b&hm=9277eeba8e19d8e26008bff4c5e34d4b5312a6803129ef3774a97eea16f82c8f&format=webp&quality=lossless"
+ICON_NAMES = {
+    "department": ("department", "badge", "police", "building", "shield", "briefcase", "government"),
+    "event": ("event", "calendar", "party", "confetti", "star"),
+    "giveaway": ("giveaway", "gift", "present", "reward", "trophy"),
+    "poll": ("poll", "voting", "vote", "chart", "graph", "ballot", "stats"),
+    "session": ("session", "server", "roblox", "controller", "gamepad", "play"),
+    "shouts": ("shout", "megaphone", "announcement", "speaker", "bullhorn", "broadcast"),
+    "notifications": ("notification", "bell", "ping", "alert"),
+    "discord": ("discord", "book", "rules"),
+    "game": ("erlc", "roblox", "gamepad", "controller"),
+    "group": ("group", "users", "members"),
+    "question": ("question", "help", "support"),
+    "report": ("report", "flag", "warning"),
+    "appeal": ("appeal", "gavel", "scales"),
+    "purchase": ("purchase", "cart", "shopping", "store", "bag"),
+    "claim": ("checkmark", "check", "tick", "approve"),
+    "close": ("crossmark", "xmark", "close", "deny", "trash"),
+    "wave": ("waving", "wave", "hello"),
+}
+icons = {}
+
+
+def match_icons(guild):
+    usable = [(re.sub("[^a-z]", "", e.name.lower()), e) for e in guild.emojis if e.is_usable()]
+    icons.clear()
+    for key, aliases in ICON_NAMES.items():
+        for alias in aliases:
+            matches = [(name, emoji) for name, emoji in usable
+                       if alias in name and not any(bad in name for bad in ("disabled", "muted", "uncheck"))]
+            if matches:
+                icons[key] = min(matches, key=lambda pair: (pair[0] != alias, "white" not in pair[0], len(pair[0])))[1]
+                break
+    logging.info("Matched server icons %s", {key: e.name for key, e in icons.items()})
+    logging.info("Available icon names: %s", ", ".join(e.name for _, e in usable))
+
+
+async def load_notifications():
+    if NOTIFICATIONS_TOP in artwork:
+        return
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as session:
+            async with session.get(NOTIFICATIONS_TOP) as response:
+                if response.status == 200 and response.content_type in ("image/webp", "image/png"):
+                    data = await response.read()
+                    if data:
+                        artwork[NOTIFICATIONS_TOP] = ("notifications." + response.content_type.split("/")[-1], data)
+                        logging.info("Loaded Notifications banner (%d bytes)", len(data))
+                        return
+    except (aiohttp.ClientError, TimeoutError):
+        pass
+    room = bot.get_channel(1584354612591337492)
+    if room:
+        try:
+            around = discord.Object(id=1585385020166639838)
+            async for msg in room.history(limit=100, around=around):
+                for a in msg.attachments:
+                    if a.id == around.id:
+                        artwork[NOTIFICATIONS_TOP] = ("notifications.png", await a.read())
+                        logging.info("Restored Notifications banner from Discord")
+                        return
+        except (discord.HTTPException, aiohttp.ClientError, TimeoutError):
+            pass
+    logging.warning("Notifications artwork unavailable, using original URL")
+
+
 PING_ROLES = (
     1584365326261424209, 1584365313154220122, 1584365274172231831,
     1584365130664255488, 1584365382284738622, 1584365479378558986,
@@ -761,6 +827,7 @@ def notification_page(member, selected=None, notice=None):
     if selected is None:
         selected = {r.id for r in member.roles}
     card = ui.Container(
+        ui.MediaGallery().add_item(media=art_url(NOTIFICATIONS_TOP)),
         ui.TextDisplay(dashboard_heading("Notifications")),
         ui.TextDisplay("Select a role to receive its pings. Green buttons show your current roles. Select one again to remove it."),
         ui.Separator(),
@@ -777,6 +844,7 @@ def notification_page(member, selected=None, notice=None):
             label = role.name if role else f"Unavailable role {index}"
             row.add_item(ui.Button(
                 label=label[:80], disabled=not available,
+                emoji=icons.get(("department", "event", "giveaway", "poll", "session", "shouts")[index-1]) or icons.get("notifications") or DASH_LOGO,
                 style=discord.ButtonStyle.success if enabled else discord.ButtonStyle.secondary,
                 custom_id=f"{PING_PREFIX}{member.id}:{rid}:{action}",
             ))
@@ -788,7 +856,7 @@ def notification_page(member, selected=None, notice=None):
     card.add_item(footer())
     view = ui.LayoutView(timeout=None)
     view.add_item(card)
-    return view, art_files(FOOTER)
+    return view, art_files(NOTIFICATIONS_TOP, FOOTER)
 
 
 async def change_notification(i, key):
@@ -834,7 +902,7 @@ async def change_notification(i, key):
 
 
 async def refresh_notification_menu(guild):
-    # Migrate the bot's old disabled option in place, without posting a new message.
+    # Update existing dashboard menus in place after a feature or icon change.
     for channel in guild.text_channels:
         if "dashboard" not in channel.name.lower():
             continue
@@ -848,11 +916,16 @@ async def refresh_notification_menu(guild):
                 view = discord.ui.LayoutView.from_message(message, timeout=None)
                 menu = next((item for item in view.walk_children()
                              if getattr(item, "custom_id", None) == DASH_MENU), None)
-                if menu and any(opt.value == "notifications" and opt.description == "Temporarily unavailable."
-                                for opt in menu.options):
+                wanted = [(key, desc, getattr(icons.get(key), "id", None)) for key, _, desc in DASH_OPTIONS]
+                if menu and [(o.value, o.description, getattr(o.emoji, "id", None)) for o in menu.options] != wanted:
                     await message.edit(view=dashboard_view(), attachments=art_files(DASHBOARD_TOP, FOOTER))
                     logging.info("Refreshed notification menu on existing dashboard")
-                break
+                current = await channel.fetch_message(message.id)
+                check = discord.ui.LayoutView.from_message(current, timeout=None)
+                enabled = any(o.value == "notifications" and o.description == DASH_OPTIONS[-1][2]
+                              for item in check.walk_children() if getattr(item, "custom_id", None) == DASH_MENU
+                              for o in item.options)
+                logging.info("Live Notifications menu enabled: %s", enabled)
         except discord.HTTPException as exc:
             logging.warning("Dashboard refresh unavailable: %s", exc.status)
 
@@ -966,7 +1039,7 @@ def category_menu(owner):
     view = discord.ui.View(timeout=180)
     for kind, (label, _) in FORMS.items():
         style = discord.ButtonStyle.primary if kind == "question" else discord.ButtonStyle.secondary
-        view.add_item(discord.ui.Button(label=label, style=style, row=1 if kind == "purchase" else 0,
+        view.add_item(discord.ui.Button(label=label, style=style, emoji=icons.get(kind), row=1 if kind == "purchase" else 0,
                                         custom_id=f"flmenu:form:{kind}:{owner}"))
     return view
 
@@ -1068,7 +1141,7 @@ async def on_interaction(i):
         return await i.response.send_message("Please use the mailbox icon to open an Assistance ticket.", ephemeral=True)
     if key in OPEN_IDS:
         return await i.response.send_message(
-            "\U0001f44b What can I help you with today?",
+            str(icons.get("wave") or "\U0001f44b") + " What can I help you with today?",
             ephemeral=True, view=category_menu(i.user.id))
     if action == "form":
         if rid not in FORMS or target != str(i.user.id):
@@ -1094,13 +1167,14 @@ async def on_ready():
     logging.info("Dashboard emoji available in bot cache: %s", bool(logo and logo.is_usable()))
     category = bot.get_channel(CATEGORY_ID)
     if category:
+        match_icons(category.guild)
         dest = log_channel(category.guild)
         logging.info("Transcript destination ready: %s", bool(dest))
         if dest:
             logging.info("Transcript visible to everyone: %s", dest.permissions_for(dest.guild.default_role).view_channel)
         else:
             logging.warning("Transcript channel cached: %s", bool(bot.get_channel(TRANSCRIPT_CHANNEL)))
-    await asyncio.gather(get_banner(), load_artwork("ticket-footer", FOOTER),
+    await asyncio.gather(get_banner(), load_notifications(), load_artwork("ticket-footer", FOOTER),
                          load_artwork("transcript-banner", TRANSCRIPT_TOP),
                          load_artwork("dashboard", DASHBOARD_TOP),
                          load_artwork("discord-regulations", REGULATIONS_TOP))
