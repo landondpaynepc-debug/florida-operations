@@ -1052,15 +1052,18 @@ class LinkUnavailable(Exception):
     pass
 
 
+DOCK_APP_ID = 1417331513791348858
+
+
 def dock_app(guild):
-    # Only trust an installed bot integration, never the member's display name.
-    ids = [role.tags.bot_id for role in guild.roles if role.is_bot_managed()
-           and role.name.casefold() == "dock"]
-    return ids[0] if len(ids) == 1 else None
+    # Pin the installed Dock integration. A bot with the same display name must not qualify.
+    if any(r.is_bot_managed() and r.tags.bot_id == DOCK_APP_ID for r in guild.roles):
+        return DOCK_APP_ID
+    return None
 
 
 async def linked_account(guild, user_id):
-    # Discord-only fallback for servers where Dock already manages verification.
+    # Dock manages the Verified role. Confirm its Discord evidence before syncing.
     # A role or a self-edited nickname alone is not ownership evidence.
     app_id = dock_app(guild)
     if not app_id or not guild.me.guild_permissions.view_audit_log:
@@ -1068,12 +1071,18 @@ async def linked_account(guild, user_id):
     member = guild.get_member(user_id) or await guild.fetch_member(user_id)
     if not member.get_role(VERIFIED_ID) or not member.nick:
         return None
+    expected = member.nick
     async for event in guild.audit_logs(limit=100, action=discord.AuditLogAction.member_update):
         if getattr(event.target, "id", None) != user_id or not hasattr(event.after, "nick"):
             continue
-        if event.user_id != app_id or event.after.nick != member.nick:
+        if event.after.nick != expected or (member.joined_at and event.created_at < member.joined_at):
             return None
-        name = member.nick.rsplit("|", 1)[-1].strip()
+        if event.user_id == bot.user.id and event.reason == "Sync confirmed Roblox username":
+            expected = event.before.nick
+            continue
+        if event.user_id != app_id or not expected:
+            return None
+        name = expected.rsplit("|", 1)[-1].strip()
         if not re.fullmatch(r"[A-Za-z0-9_]{3,20}", name):
             return None
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6)) as s:
@@ -1187,7 +1196,7 @@ async def apply_verified(member, account):
             and verified.is_assignable() and unverified.is_assignable()):
         return "Staff need to check Manage Roles and the bot's role position. Please try again once that is fixed."
     if not member.get_role(VERIFIED_ID):
-        await member.add_roles(verified, reason="Confirmed Dock account in DM")
+        return "The Verified role is no longer present. Please complete Dock verification again."
     if member.get_role(UNVERIFIED_ID):
         await member.remove_roles(unverified, reason="Confirmed Dock account in DM")
     if member.nick != account["name"]:
@@ -1217,7 +1226,7 @@ async def confirm_verification(i, key):
         await i.response.defer()
         account = await linked_account(guild, i.user.id)
         if not account:
-            return await send_link_instructions(guild, i.user)
+            return await i.user.send("Dock has not confirmed a profile yet. Complete the Dock link and select **Check Again**. If you need help, open an Assistance ticket.")
         if parts[1] == "retry" or str(account["id"]) != parts[4]:
             return await i.message.edit(view=confirmation_view(guild, i.user.id, account))
         member = await guild.fetch_member(i.user.id)
@@ -1258,6 +1267,13 @@ async def welcome_member(member):
     channel = member.guild.get_channel(WELCOME_CHANNEL)
     if member.bot or channel is None:
         return
+    unverified = member.guild.get_role(UNVERIFIED_ID)
+    if (unverified and unverified.is_assignable() and not member.get_role(VERIFIED_ID)
+            and not member.get_role(UNVERIFIED_ID)):
+        try:
+            await member.add_roles(unverified, reason="Joined Florida State Roleplay")
+        except discord.HTTPException as exc:
+            logging.warning("Could not assign the Unverified role: %s", exc.status)
     verification = verification_channel(member.guild)
     link = verification.mention if verification else "the verification panel"
     if member.guild.member_count:
