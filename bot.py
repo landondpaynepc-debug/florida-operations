@@ -42,46 +42,81 @@ async def lookup(name):
 def clean(value):
     return discord.utils.escape_markdown(value.strip())[:1024] or "None provided"
 
-def details(member, name, concern, notes, result):
-    e = discord.Embed(title="Florida State Roleplay | Assistance", color=color,
-                      description=f"Opened by {member.mention}  |  {member.id}")
-    if result:
-        u, extra = result
-        uid = u["id"]
-        e.url = f"https://www.roblox.com/users/{uid}/profile"
-        e.add_field(name="Roblox profile", value=f"[{clean(u['displayName'])} (@{clean(u['name'])})]({e.url})")
-        e.add_field(name="User ID",value=str(uid))
-        created = int(datetime.fromisoformat(u["created"].replace("Z","+00:00")).timestamp())
-        e.add_field(name="Joined", value=f"<t:{created}:D>")
-        for label,data in zip(("Friends","Followers","Following"),extra[1:]):
-            if isinstance(data,dict) and "count" in data:
-                e.add_field(name=label,value=str(data["count"]))
-        if isinstance(extra[0],dict) and extra[0].get("data"):
-            url = extra[0]["data"][0].get("imageUrl")
-            if url:
-                e.set_thumbnail(url=url)
-        if u.get("description"):
-            e.add_field(name="Roblox bio",value=clean(u["description"]),inline=False)
-        if u.get("isBanned"):
-            e.add_field(name="Account status",value="Banned")
-    else:
-        e.add_field(name="Roblox lookup unavailable", value=clean(name),inline=False)
-    e.add_field(name="Concern",value=clean(concern),inline=False)
-    e.add_field(name="Additional information",value=clean(notes),inline=False)
-    e.set_footer(text="Username supplied by requester | Account ownership unverified")
-    return e
+def profile(name, result):
+    if not result:
+        return discord.ui.TextDisplay(f"**Roblox**  {clean(name)}\n-# Profile lookup unavailable")
+    user, extra = result
+    uid = user["id"]
+    joined = int(datetime.fromisoformat(user["created"].replace("Z","+00:00")).timestamp())
+    stats = "   ".join(f"{label} **{data['count']:,}**" for label, data in
+        zip(("Friends","Followers","Following"), extra[1:]) if isinstance(data,dict) and "count" in data)
+    link = f"[{clean(user['displayName'])} (@{clean(user['name'])})](https://www.roblox.com/users/{uid}/profile)"
+    text = f"**Roblox**  {link}\nID \u0060{uid}\u0060   \u00b7   Joined <t:{joined}:D>\n{stats}"
+    if user.get("isBanned"):
+        text += "\n**Account banned**"
+    if user.get("description"):
+        text += "\n-# " + clean(user["description"]).replace("\n"," ")[:300]
+    text += "\n-# Account ownership unverified"
+    if isinstance(extra[0],dict) and extra[0].get("data"):
+        url = extra[0]["data"][0].get("imageUrl")
+        if url:
+            return discord.ui.Section(text, accessory=discord.ui.Thumbnail(url))
+    return discord.ui.TextDisplay(text)
+
+
+def ticket_view(ch, member, role, name, result, concern, notes, banner):
+    ui = discord.ui
+    number = str(ch.id)[-6:]
+    opened = int(ch.created_at.timestamp())
+    key = f"{role.id}:{member.id}"
+    fence = "\u0060" * 3
+    def answer(label, value):
+        value = value.strip().replace("\u0060", "\u02cb")
+        return ui.TextDisplay(f"**{label}**\n{fence}\n{value}\n{fence}")
+    card = ui.Container(
+        ui.MediaGallery().add_item(media=banner),
+        ui.TextDisplay(f"## Assistance \u00b7 #{number}\nThank you for reaching out. A staff member will review your request shortly."),
+        ui.Separator(),
+        ui.TextDisplay(f"**Opened by**  {member.mention}  \u00b7  \u0060{member.id}\u0060\n**Opened**  <t:{opened}:R>"),
+        ui.Separator(),
+        answer("Inquiry", concern),
+    )
+    if notes.strip():
+        card.add_item(answer("Additional information", notes))
+    card.add_item(ui.Separator())
+    card.add_item(profile(name, result))
+    card.add_item(ui.ActionRow(
+        ui.Button(label="Claim",style=discord.ButtonStyle.success,custom_id="fsrp:claim:"+key),
+        ui.Button(label="Close",style=discord.ButtonStyle.danger,custom_id="fsrp:close:"+key)))
+    view = ui.LayoutView(timeout=None)
+    view.add_item(card)
+    return view
+
+
+claim_lock = asyncio.Lock()
+
+
+async def claim(i):
+    await i.response.defer(ephemeral=True, thinking=True)
+    async with claim_lock:
+        message = await i.channel.fetch_message(i.message.id)
+        view = discord.ui.LayoutView.from_message(message, timeout=None)
+        control = next((item for item in view.walk_children()
+                        if getattr(item,"custom_id",None) == i.data["custom_id"]), None)
+        if not control or control.disabled:
+            return await i.followup.send("A staff member already claimed this ticket.")
+        control.disabled = True
+        control.label = "Claimed"
+        header = view.children[0].children[1]
+        header.content = header.content.split("\n")[0] + f"\n**Claimed by**  {i.user.mention}"
+        await message.edit(view=view, allowed_mentions=discord.AllowedMentions.none())
+        await i.followup.send("You claimed this ticket.")
+
 
 def button(label, key, style):
     view = discord.ui.View(timeout=None)
     view.add_item(discord.ui.Button(label=label,custom_id=key,style=style))
     return view
-
-async def branded(files, embed):
-    if not files:
-        return {"embed": embed}
-    file = await files[0].to_file(description=None, filename="assistance." + files[0].filename.split(".")[-1])
-    banner = discord.Embed().set_image(url="attachment://" + file.filename)
-    return {"file": file, "embeds": [banner, embed]}
 
 @bot.event
 async def on_message(message):
@@ -223,18 +258,21 @@ class Request(discord.ui.Modal,title="Florida State Roleplay | Assistance"):
                 return await send("Username not found. Try again with your Roblox username instead of your display name.")
         except (aiohttp.ClientError,TimeoutError,ValueError,KeyError):
             result = None
-        embed = details(i.user,name,self.concern.value,self.notes.value,result)
-        embed.title = "Florida State Roleplay | " + self.team
-        panel = await self.panel.channel.fetch_message(self.panel.id)
-        options = await branded(panel.attachments, embed)
+        image = await get_banner(self.panel.channel)
+        options = {}
+        banner = BANNER_URL
+        if image:
+            options["file"] = discord.File(io.BytesIO(image),filename=BANNER_NAME)
+            banner = "attachment://" + BANNER_NAME
         access = discord.PermissionOverwrite(view_channel=True,send_messages=True,read_message_history=True,attach_files=True)
         perms = {g.default_role:discord.PermissionOverwrite(view_channel=False),role:access,i.user:access,
                  g.me:discord.PermissionOverwrite(view_channel=True,send_messages=True,read_message_history=True,
                      attach_files=True,embed_links=True,manage_channels=True,manage_roles=True)}
         ch = await g.create_text_channel(f"{self.team.split()[0].lower()}-ticket-{i.user.id}",category=cat,topic=topic+str(role.id),overwrites=perms)
         try:
-            await ch.send(**options,view=button("Close Ticket",f"fsrp:close:{role.id}:{i.user.id}",discord.ButtonStyle.danger))
-        except discord.HTTPException:
+            view = ticket_view(ch,i.user,role,name,result,self.concern.value,self.notes.value,banner)
+            await ch.send(**options,view=view)
+        except Exception:
             await ch.delete(reason="Ticket opening failed")
             raise
         await send(f"Your private ticket is ready in {ch.mention}.")
@@ -256,9 +294,11 @@ async def on_interaction(i):
     if action == "open":
         return await i.response.send_modal(Request(STAFF_ID,CATEGORY_ID,i.message))
     if not (i.user.guild_permissions.administrator or i.user.get_role(int(rid))):
-        return await i.response.send_message("Only staff can close tickets.",ephemeral=True)
+        return await i.response.send_message("Only staff can claim or close tickets.",ephemeral=True)
     if i.channel.topic != f"fsrp:{target}:{rid}":
         return await i.response.send_message("This ticket is no longer active.",ephemeral=True)
+    if action == "claim":
+        return await claim(i)
     if action == "close":
         return await i.response.send_message("Remove requester access and retain the channel for staff?",ephemeral=True,
             view=button("Confirm Close",f"fsrp:confirm:{rid}:{target}",discord.ButtonStyle.danger))
