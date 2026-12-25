@@ -643,9 +643,11 @@ async def get_banner(channel=None):
 DASHBOARD_TOP = "https://images-ext-1.discordapp.net/external/SY8f34sSKGW6Jt01de-FgtmqzHzQWxvfZSFk2HH-EpA/https/config.monolithtech.cc/api/public/banners/fc386eed82cd8280/55a53ac1d6658cf760e27a4cfa3ccfa4b80aadc4aff9552a6616b23a7dfe9dd4.png?format=webp&quality=lossless"
 REGULATIONS_TOP = "https://images-ext-1.discordapp.net/external/aNv-oySSzoHZmZ6I62zObwNtyiWGQ4HiIr-7kel8Q2M/https/config.monolithtech.cc/api/public/banners/6c75c6c3c7d757dd/4e0cb2528d483ab1a6aade18c3631432b9fb93a9e1c2f3572c1a387de3830d0a.png?format=webp&quality=lossless&width=640&height=192"
 DASH_MENU = "florida:dashboard:menu"
+COMMUNITY_GROUP_URL = "https://www.roblox.com/communities/550341887/Florida-State-Roleplay-Main-Group-mfrpvc#!/about"
 DASH_OPTIONS = (
     ("discord", "Discord Rules", "Read before posting in Discord."),
     ("game", "In-Game Rules", "Read before joining an ER:LC session."),
+    ("community", "Community Group", "Join our main Roblox group."),
     ("group", "Whitelisted Group", "Temporarily unavailable."),
     ("notifications", "Notifications", "Choose which pings you receive."),
 )
@@ -691,7 +693,7 @@ def dashboard_heading(title):
 def dashboard_view():
     ui = discord.ui
     menu = ui.Select(
-        custom_id=DASH_MENU, placeholder="Rules, whitelisted group or notifications",
+        custom_id=DASH_MENU, placeholder="Rules, groups or notifications",
         options=[discord.SelectOption(label=label, value=key, description=desc, emoji=icons.get(key))
                  for key, label, desc in DASH_OPTIONS],
     )
@@ -699,7 +701,7 @@ def dashboard_view():
         ui.MediaGallery().add_item(media=art_url(DASHBOARD_TOP)),
         ui.TextDisplay(dashboard_heading("Welcome to Florida State Roleplay")),
         ui.Separator(),
-        ui.TextDisplay("Read the **Discord Rules** before posting and the **In-Game Rules** before joining an ER:LC session. Select **Notifications** to choose your pings."),
+        ui.TextDisplay("Review the **Discord Rules** and **In-Game Rules**, join our **Community Group** on Roblox, or select **Notifications** to choose your pings."),
         ui.ActionRow(menu),
         footer(),
     )
@@ -722,11 +724,18 @@ def dashboard_page(key):
         title = "In-Game Rules"
         intro = "Follow these rules during Florida State Roleplay sessions. Staff may take moderation action for violations."
         rules = GAME_RULES
+    elif key == "community":
+        title = "Community Group"
+        intro = "Open Florida State Roleplay’s main group on Roblox and select Join Community."
+        rules = ()
     else:
         title = next(label for value, label, _ in DASH_OPTIONS if key == value)
         intro = "This option is temporarily unavailable."
         rules = ()
     card.add_item(ui.TextDisplay(dashboard_heading(title) + f"\n*{intro}*"))
+    if key == "community":
+        card.add_item(ui.ActionRow(ui.Button(label="Open Roblox Group", url=COMMUNITY_GROUP_URL,
+                                             emoji=icons.get("community"))))
     for n, (label, text) in enumerate(rules, 1):
         card.add_item(ui.Separator())
         card.add_item(ui.TextDisplay(f"\u0060{n:02d}\u0060  **__{label}__**\n{text}"))
@@ -748,6 +757,7 @@ ICON_NAMES = {
     "discord": ("DiscordLogo", "discord"),
     "game": ("ERLC", "RobloxLogo"),
     "group": ("community", "people"),
+    "community": ("RobloxLogo", "community", "people"),
     "question": ("support", "info"),
     "report": ("Report", "reports"),
     "appeal": ("legal", "moderate"),
@@ -916,13 +926,13 @@ async def refresh_notification_menu(guild):
                 wanted = [(key, desc, getattr(icons.get(key), "id", None)) for key, _, desc in DASH_OPTIONS]
                 if menu and [(o.value, o.description, getattr(o.emoji, "id", None)) for o in menu.options] != wanted:
                     await message.edit(view=dashboard_view(), attachments=art_files(DASHBOARD_TOP, FOOTER))
-                    logging.info("Refreshed notification menu on existing dashboard")
+                    logging.info("Refreshed existing dashboard menu")
                 current = await channel.fetch_message(message.id)
                 check = discord.ui.LayoutView.from_message(current, timeout=None)
-                enabled = any(o.value == "notifications" and o.description == DASH_OPTIONS[-1][2]
-                              for item in check.walk_children() if getattr(item, "custom_id", None) == DASH_MENU
-                              for o in item.options)
-                logging.info("Live Notifications menu enabled: %s", enabled)
+                options = [(o.value, o.label, o.description)
+                           for item in check.walk_children() if getattr(item, "custom_id", None) == DASH_MENU
+                           for o in item.options]
+                logging.info("Live dashboard matches all options: %s", tuple(options) == DASH_OPTIONS)
         except discord.HTTPException as exc:
             logging.warning("Dashboard refresh unavailable: %s", exc.status)
 
