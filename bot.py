@@ -78,7 +78,7 @@ def button(label, key, style):
 async def branded(files, embed):
     if not files:
         return {"embed": embed}
-    file = await files[0].to_file(filename="assistance." + files[0].filename.split(".")[-1])
+    file = await files[0].to_file(description=None, filename="assistance." + files[0].filename.split(".")[-1])
     banner = discord.Embed().set_image(url="attachment://" + file.filename)
     return {"file": file, "embeds": [banner, embed]}
 
@@ -95,11 +95,32 @@ async def ticketpanel(ctx):
     files = ctx.message.attachments
     if files and (files[0].content_type not in ("image/webp","image/png","image/jpeg") or files[0].size > 8*1024**2):
         return await ctx.send("Attach the Assistance banner (WebP, PNG or JPEG up to 8 MB).")
-    intro = discord.Embed(title="How can we help?",color=color,
-        description="Select **Open Ticket** to contact Florida State Roleplay staff privately. Have your Roblox username ready. Never share passwords or verification codes.")
-    options = await branded(files, intro)
-    await ctx.send(**options,
-        view=button("Open Ticket",f"fsrp:open:{staff.id}:{category.id}",discord.ButtonStyle.primary))
+    if not files and ctx.channel.permissions_for(ctx.me).read_message_history:
+        async for message in ctx.channel.history(limit=100):
+            if (message.author.id == ctx.me.id and message.attachments
+                    and message.attachments[0].filename.startswith("assistance.")):
+                files = message.attachments
+                break
+    if not files:
+        return await ctx.send("Attach the Florida Assistance banner to !ticketpanel the first time you post it here.")
+    ext = {"image/webp": "webp", "image/png": "png", "image/jpeg": "jpg"}[files[0].content_type]
+    file = await files[0].to_file(filename="assistance." + ext, description=None)
+    ui = discord.ui
+    gallery = ui.MediaGallery().add_item(media="attachment://" + file.filename)
+    request = ui.Button(label="Open Ticket", style=discord.ButtonStyle.secondary,
+                        custom_id=f"fsrp:open:{staff.id}:{category.id}")
+    card = ui.Container(
+        gallery,
+        ui.Separator(),
+        ui.TextDisplay("**How can we assist you?**\nContact the Florida State Roleplay staff team privately."),
+        ui.Separator(),
+        ui.Section("**General Support**\nGet help with server questions, technical issues, or staff concerns.",
+                   accessory=request),
+        ui.TextDisplay("-# Have your Roblox username ready. Never share passwords or login codes.")
+    )
+    view = ui.LayoutView(timeout=None)
+    view.add_item(card)
+    await ctx.send(file=file, view=view)
 
 @ticketpanel.error
 async def panel_error(ctx,error):
