@@ -91,8 +91,8 @@ def ticket_view(ch, member, role, name, result, title, answers, banner):
     card.add_item(profile(name, result))
     card.add_item(ui.TextDisplay("-# When this ticket closes, staff save a transcript and the bot sends you a copy by DM."))
     card.add_item(ui.ActionRow(
-        ui.Button(label="Claim",emoji=icons.get("claim"),style=discord.ButtonStyle.success,custom_id="fsrp:claim:"+key),
-        ui.Button(label="Close",emoji=icons.get("close"),style=discord.ButtonStyle.danger,custom_id="fsrp:close:"+key)))
+        ui.Button(label="Claim",emoji=icons.get("claim"),style=discord.ButtonStyle.secondary,custom_id="fsrp:claim:"+key),
+        ui.Button(label="Close",emoji=icons.get("close"),style=discord.ButtonStyle.secondary,custom_id="fsrp:close:"+key)))
     card.add_item(footer())
     view = ui.LayoutView(timeout=None)
     view.add_item(card)
@@ -824,7 +824,7 @@ def notification_page(member, selected=None, notice=None):
     card = ui.Container(
         ui.MediaGallery().add_item(media=art_url(NOTIFICATIONS_TOP)),
         ui.TextDisplay(dashboard_heading("Notifications")),
-        ui.TextDisplay("Select a role to receive its pings. Green buttons show your current roles. Select one again to remove it."),
+        ui.TextDisplay("Select a role to receive its pings. A checkmark shows which roles you have. Select one again to remove it."),
         ui.Separator(),
     )
     unavailable = False
@@ -838,9 +838,9 @@ def notification_page(member, selected=None, notice=None):
             unavailable |= not available
             label = role.name if role else f"Unavailable role {index}"
             row.add_item(ui.Button(
-                label=label[:80], disabled=not available,
+                label=(("\u2713 " if enabled else "") + label)[:80], disabled=not available,
                 emoji=icons.get(PING_ICONS[index-1]) or icons.get("notifications") or DASH_LOGO,
-                style=discord.ButtonStyle.success if enabled else discord.ButtonStyle.secondary,
+                style=discord.ButtonStyle.secondary,
                 custom_id=f"{PING_PREFIX}{member.id}:{rid}:{action}",
             ))
         card.add_item(row)
@@ -1033,8 +1033,7 @@ def assistance_view(url="attachment://" + BANNER_NAME):
 def category_menu(owner):
     view = discord.ui.View(timeout=180)
     for kind, (label, _) in FORMS.items():
-        style = discord.ButtonStyle.primary if kind == "question" else discord.ButtonStyle.secondary
-        view.add_item(discord.ui.Button(label=label, style=style, emoji=icons.get(kind), row=1 if kind == "purchase" else 0,
+        view.add_item(discord.ui.Button(label=label, style=discord.ButtonStyle.secondary, emoji=icons.get(kind), row=1 if kind == "purchase" else 0,
                                         custom_id=f"flmenu:form:{kind}:{owner}"))
     return view
 
@@ -1218,7 +1217,7 @@ def verify_panel():
         ui.TextDisplay(dashboard_heading("Verify with Dock")),
         ui.TextDisplay("Select **Verify with Dock** to receive a personal verification link in your DMs. After linking Roblox, confirm your account in the next message to sync your server nickname."),
         ui.ActionRow(
-            ui.Button(label="Verify with Dock", style=discord.ButtonStyle.primary, custom_id=VERIFY_START)),
+            ui.Button(label="Verify with Dock", style=discord.ButtonStyle.secondary, custom_id=VERIFY_START)),
         footer()))
     return view
 
@@ -1260,7 +1259,7 @@ def confirmation_view(guild, owner, account):
         ui.TextDisplay(dashboard_heading("Confirm your Roblox account")),
         ui.TextDisplay(f"**{clean(guild.name)}**\n{linked} \u00b7 {account['id']}\n\nConfirm only if this is your account. Your server nickname will become **{clean(account['name'])}**. We will never ask for your password or login codes."),
         ui.ActionRow(
-            ui.Button(label="Confirm Account", style=discord.ButtonStyle.success, custom_id=f"flverify:confirm:{key}"),
+            ui.Button(label="Confirm Account", style=discord.ButtonStyle.secondary, custom_id=f"flverify:confirm:{key}"),
             ui.Button(label="Not My Account", style=discord.ButtonStyle.secondary, custom_id=f"flverify:cancel:{key}")),
         footer(),
     ))
@@ -1380,7 +1379,8 @@ async def refresh_verify_panel(guild):
             ids = {getattr(x, "custom_id", None) for x in layout.walk_children()}
             if VERIFY_START not in ids:
                 continue
-            if VERIFY_INFO in ids:
+            if VERIFY_INFO in ids or any(isinstance(x, discord.ui.Button) and x.custom_id == VERIFY_START
+                                         and x.style != discord.ButtonStyle.secondary for x in layout.walk_children()):
                 msg = await msg.edit(view=verify_panel(), attachments=art_files(VERIFY_BANNER, FOOTER))
                 layout = discord.ui.LayoutView.from_message(msg, timeout=None)
                 logging.info("Updated verification panel, More Info removed: %s",
@@ -1389,6 +1389,32 @@ async def refresh_verify_panel(guild):
                 logging.info("Verification panel has single action")
     except discord.HTTPException as exc:
         logging.warning("Could not refresh verification panel: %s", exc.status)
+
+
+async def refresh_ticket_buttons(guild):
+    changed = 0
+    for room in guild.text_channels:
+        if room.category_id != CATEGORY_ID or not ticket_state(room):
+            continue
+        try:
+            async for message in room.history(limit=5, oldest_first=True):
+                if message.author.id != bot.user.id or not message.components:
+                    continue
+                view = discord.ui.LayoutView.from_message(message, timeout=None)
+                controls = [item for item in view.walk_children()
+                            if isinstance(item, discord.ui.Button)
+                            and (item.custom_id or "").startswith(("fsrp:claim:", "fsrp:close:"))]
+                if not controls:
+                    continue
+                if any(item.style != discord.ButtonStyle.secondary for item in controls):
+                    for item in controls:
+                        item.style = discord.ButtonStyle.secondary
+                    await message.edit(view=view, allowed_mentions=discord.AllowedMentions.none())
+                    changed += 1
+                break
+        except discord.HTTPException as exc:
+            logging.warning("Could not update ticket buttons: %s", exc.status)
+    logging.info("Updated gray buttons on %d existing ticket cards", changed)
 
 
 async def welcome_member(member):
@@ -1450,7 +1476,7 @@ def review_view(member, form, account, review_id):
             heading = "Ticket Reason" if n == reason_index else label
             card.add_item(ui.TextDisplay(f"**{heading}**\n{clean(field.value)}"))
     card.add_item(ui.Separator())
-    card.add_item(ui.ActionRow(ui.Button(label="Create Ticket", style=discord.ButtonStyle.primary,
+    card.add_item(ui.ActionRow(ui.Button(label="Create Ticket", style=discord.ButtonStyle.secondary,
                                          custom_id=f"flreview:{review_id}")))
     card.add_item(footer())
     view = ui.LayoutView(timeout=None)
@@ -1621,6 +1647,7 @@ async def on_ready():
             logging.info("Notification role %s (%s) assignable: %s", rid, role.name if role else "missing", can_assign_ping(role))
         await refresh_verify_panel(category.guild)
         await refresh_notification_menu(category.guild)
+        await refresh_ticket_buttons(category.guild)
 
     if category and dest and dest.permissions_for(dest.guild.me).read_message_history:
         # Check the representation returned by Discord without downloading transcript contents.
