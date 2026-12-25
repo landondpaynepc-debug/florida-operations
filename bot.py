@@ -83,6 +83,22 @@ async def branded(files, embed):
     banner = discord.Embed().set_image(url="attachment://" + file.filename)
     return {"file": file, "embeds": [banner, embed]}
 
+@bot.event
+async def on_message(message):
+    if message.author.bot or not message.guild:
+        return
+    ctx = await bot.get_context(message)
+    if not ctx.valid:
+        return
+    try:
+        await message.delete()
+    except discord.NotFound:
+        pass
+    except discord.HTTPException as exc:
+        logging.warning("Command deletion failed in channel %s (HTTP %s)", message.channel.id, exc.status)
+    await bot.invoke(ctx)
+
+
 @bot.command()
 @commands.guild_only()
 @commands.has_guild_permissions(administrator=True)
