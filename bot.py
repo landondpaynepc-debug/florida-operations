@@ -643,6 +643,145 @@ async def get_banner(channel=None):
     return None
 
 
+DASHBOARD_TOP = "https://images-ext-1.discordapp.net/external/SY8f34sSKGW6Jt01de-FgtmqzHzQWxvfZSFk2HH-EpA/https/config.monolithtech.cc/api/public/banners/fc386eed82cd8280/55a53ac1d6658cf760e27a4cfa3ccfa4b80aadc4aff9552a6616b23a7dfe9dd4.png?format=webp&quality=lossless"
+REGULATIONS_TOP = "https://images-ext-1.discordapp.net/external/aNv-oySSzoHZmZ6I62zObwNtyiWGQ4HiIr-7kel8Q2M/https/config.monolithtech.cc/api/public/banners/6c75c6c3c7d757dd/4e0cb2528d483ab1a6aade18c3631432b9fb93a9e1c2f3572c1a387de3830d0a.png?format=webp&quality=lossless&width=640&height=192"
+DASH_MENU = "florida:dashboard:menu"
+DASH_OPTIONS = (
+    ("discord", "Discord Rules", "Read before posting in Discord."),
+    ("game", "In-Game Rules", "Read before joining an ER:LC session."),
+    ("group", "Whitelisted Group", "Temporarily unavailable."),
+    ("notifications", "Notifications", "Temporarily unavailable."),
+)
+
+DISCORD_RULES = (
+    ("Nicknames", "Use your Roblox username as your Discord nickname. Department members must put their callsign first, as in \u0060[callsign] | [Roblox username]\u0060."),
+    ("Profanity", "Mild swearing is allowed. Excessive or harsh profanity will result in moderation."),
+    ("Advertising", "Do not advertise to members, including through DMs. You may apply for a partnership. Unauthorized advertising will result in a ban."),
+    ("English", "Use English in Florida State Roleplay so staff can moderate conversations."),
+    ("Drama", "Keep personal disputes out of the server. Resolve disagreements privately. Disruptive behavior may result in a ban."),
+    ("NSFW", "Do not share NSFW content. Violations will result in a blacklist and ban."),
+    ("Pinging", "Only ping Directive+ for a valid reason. Do not ping more than four members in a single message."),
+    ("Respect", "Treat everyone with respect, regardless of rank or permissions. Hate speech and bullying are prohibited."),
+)
+
+GAME_RULES = (
+    ("Random Deathmatch (RDM)", "Do not kill another player without a valid roleplay reason."),
+    ("Vehicle Deathmatch (VDM)", "Do not use a vehicle to injure or kill another player."),
+    ("Safezones", "All spawn areas are safezones. Do not roleplay or attack anyone inside a safezone."),
+    ("Fail Roleplay (FRP)", "Keep actions realistic. Mass FRP is a major offense. **Police vehicles** cannot be used for crimes. Suspects may not enter an officer's car to force a ride. Use civilian vehicles for illegal roleplay. **Powergaming** is prohibited. Do not force outcomes or contradict what the game shows, such as claiming clear windows are tinted or a firearm is an airsoft gun."),
+    ("Unrealistic Driving", "Do not drive recklessly, exceed 125 MPH, weave through lanes, or drive against traffic without priority. **ATVs** must stay off public roads. Use trails or areas like High Rock Park."),
+    ("New Life Rule (NLR)", "After respawning, do not use information, grudges, or intelligence from your previous life."),
+    ("Fear Roleplay", "React realistically to threats. If someone points a weapon at you, you cannot simply draw and shoot."),
+    ("Evading Law Enforcement", "Flee only for a valid roleplay reason, such as being wanted, driving a stolen vehicle, using a stolen plate, or carrying illegal items. Fleeing a stop with nothing to hide is Fail Roleplay."),
+    ("Peacetimer", "Respect the peace timer after respawning. Do not attack anyone or engage in combat during this period."),
+    ("Realistic Avatars", "No troll or cartoon avatars. **Animal roleplay** requires Management or higher approval. Animals cannot drive, speak, use firearms, or act human. **Civilians** may not wear tactical gear such as plate carriers, tactical vests, duty belts, or military equipment."),
+    ("Exploits & Tool Abuse", "Do not exploit ER:LC bugs, use unauthorized third-party tools, or bypass the chat filter."),
+    ("Staff Cooperation", "Follow staff instructions and do not disrupt staff scenes. Impersonating, evading, or disrespecting staff increases penalties."),
+    ("Intent to Roleplay", "Participate actively. No intent to roleplay (NITRP) and leaving mid-scene to avoid consequences (LTAP) are prohibited."),
+    ("Organized Crime Group Limit", "Organized crime is limited to **three participants** unless a larger group has prior approval. Failure to stop within five minutes may result in warnings or removal. **Spray paint** requires whitelist status or membership in a registered Civilian Operations gang. Spray only on walls, never floors."),
+    ("Priority Scene Limits", "Limit priority scenes to **four participants and two vehicles**. Civilians may not join RTO by taking an officer's radio. Do not play on LEO, Fire, or DOT teams while in a priority scene."),
+    ("Additional Actors", "Only civilians present when a scene starts may participate. Do not pull up to an active stop, crash, or arrest to get involved. The sole exception is a scene with **4+ LEO**. News crews and other roleplay intended to enhance the scene may attend."),
+)
+
+
+def dashboard_heading(guild, title):
+    logos = {"fsrp", "florida", "floridastateroleplay", "fsrplogo", "floridalogo"}
+    icon = next((e for e in guild.emojis if e.name.lower().replace("_", "") in logos
+                 and e.is_usable()), None)
+    return "## " + (f"{icon}  " if icon else "") + title
+
+
+def dashboard_view(guild):
+    ui = discord.ui
+    menu = ui.Select(
+        custom_id=DASH_MENU, placeholder="Rules, whitelisted group or notifications",
+        options=[discord.SelectOption(label=label, value=key, description=desc)
+                 for key, label, desc in DASH_OPTIONS],
+    )
+    view = ui.LayoutView(timeout=None)
+    view.add_item(ui.MediaGallery().add_item(media=art_url(DASHBOARD_TOP)))
+    view.add_item(ui.TextDisplay(dashboard_heading(guild, "Welcome to Florida State Roleplay")))
+    view.add_item(ui.TextDisplay("Read the **Discord Rules** before posting and the **In-Game Rules** before joining an ER:LC session. Choose a section below to view it privately."))
+    view.add_item(ui.ActionRow(menu))
+    view.add_item(footer())
+    return view
+
+
+def dashboard_page(guild, key):
+    ui = discord.ui
+    card = ui.Container()
+    art = [FOOTER]
+    if key == "discord":
+        art.insert(0, REGULATIONS_TOP)
+        card.add_item(ui.MediaGallery().add_item(media=art_url(REGULATIONS_TOP)))
+        title = "Discord Regulations"
+        intro = "These rules apply to all Florida State Roleplay communications. Violations may result in moderation. Rules may change at any time."
+        rules = DISCORD_RULES
+    elif key == "game":
+        title = "In-Game Rules"
+        intro = "Follow these rules during Florida State Roleplay sessions. Staff may take moderation action for violations."
+        rules = GAME_RULES
+    else:
+        title = next(label for value, label, _ in DASH_OPTIONS if key == value)
+        intro = "This option is temporarily unavailable."
+        rules = ()
+    card.add_item(ui.TextDisplay(dashboard_heading(guild, title) + f"\n*{intro}*"))
+    for n, (label, text) in enumerate(rules, 1):
+        card.add_item(ui.Separator())
+        card.add_item(ui.TextDisplay(f"\u0060{n:02d}\u0060  **__{label}__**\n{text}"))
+    card.add_item(footer())
+    view = ui.LayoutView(timeout=None)
+    view.add_item(card)
+    return view, art_files(*art)
+
+
+async def select_dashboard(i):
+    values = i.data.get("values", [])
+    if len(values) != 1 or values[0] not in {key for key, _, _ in DASH_OPTIONS}:
+        return await i.response.send_message("Please select a dashboard section.", ephemeral=True)
+    view, files = dashboard_page(i.guild, values[0])
+    await i.response.send_message(view=view, files=files, ephemeral=True,
+                                  allowed_mentions=discord.AllowedMentions.none())
+    # Reset the selection without replacing the panel or its uploaded artwork.
+    try:
+        reset = discord.ui.LayoutView.from_message(i.message, timeout=None)
+        await i.message.edit(view=reset)
+    except discord.HTTPException as exc:
+        logging.warning("Dashboard menu reset failed (%s)", exc.status)
+
+
+def is_dashboard(message, bot_id):
+    return message.author.id == bot_id and any(
+        child.get("custom_id") == DASH_MENU for row in message.components
+        for child in row.to_dict().get("components", [])
+    )
+
+
+@bot.command()
+@commands.guild_only()
+@commands.has_guild_permissions(administrator=True)
+async def dashboard(ctx):
+    async with panel_lock:
+        view = dashboard_view(ctx.guild)
+        if ctx.channel.permissions_for(ctx.me).read_message_history:
+            async for msg in ctx.channel.history(limit=100):
+                if is_dashboard(msg, ctx.me.id):
+                    try:
+                        await msg.edit(view=view, attachments=art_files(DASHBOARD_TOP, FOOTER))
+                        return
+                    except discord.NotFound:
+                        continue
+        await ctx.send(view=view, files=art_files(DASHBOARD_TOP, FOOTER), nonce=str(ctx.message.id))
+
+
+@dashboard.error
+async def dashboard_error(ctx, error):
+    if isinstance(error, commands.MissingPermissions):
+        return await ctx.send("Only administrators can post the dashboard.", delete_after=6)
+    logging.error("Dashboard failed: %s", str(error)[:350])
+    await ctx.send("Could not post the dashboard. Check my channel, file, and embed permissions.", delete_after=12)
+
+
 MAILBOX = "<:whitemailbox:1585424067714883594>"
 FORMS = {
     "question": ("Question", [
@@ -791,6 +930,8 @@ async def on_interaction(i):
     if i.type != discord.InteractionType.component or not i.guild or i.message.author.id != bot.user.id:
         return
     key = i.data.get("custom_id","")
+    if key == DASH_MENU:
+        return await select_dashboard(i)
     if not key.startswith(("fsrp:", "flmenu:")) or key.count(":") != 3:
         return
     _,action,rid,target = key.split(":")
@@ -829,7 +970,9 @@ async def on_ready():
         else:
             logging.warning("Transcript channel cached: %s", bool(bot.get_channel(TRANSCRIPT_CHANNEL)))
     await asyncio.gather(get_banner(), load_artwork("ticket-footer", FOOTER),
-                         load_artwork("transcript-banner", TRANSCRIPT_TOP))
+                         load_artwork("transcript-banner", TRANSCRIPT_TOP),
+                         load_artwork("dashboard", DASHBOARD_TOP),
+                         load_artwork("discord-regulations", REGULATIONS_TOP))
 
     if category and dest and dest.permissions_for(dest.guild.me).read_message_history:
         # Check the representation returned by Discord without downloading transcript contents.
