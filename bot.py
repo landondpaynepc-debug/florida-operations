@@ -656,8 +656,8 @@ DASH_OPTIONS = (
     ("notifications", "Notifications", "Choose which pings you receive."),
 )
 # Bump the version when adding options so older workers ignore the new menu.
-DASH_MENU = "florida:dashboard:menu:v3"
-DASH_MENU_IDS = {LEGACY_DASH_MENU, "florida:dashboard:menu:v2", DASH_MENU}
+DASH_MENU = "florida:dashboard:menu:v4"
+DASH_MENU_IDS = {LEGACY_DASH_MENU, "florida:dashboard:menu:v2", "florida:dashboard:menu:v3", DASH_MENU}
 
 DISCORD_RULES = (
     ("Nicknames", "Use your Roblox username as your Discord nickname. Department members must put their callsign first, as in \u0060[callsign] | [Roblox username]\u0060."),
@@ -943,7 +943,7 @@ def eligible_roles(member):
     return [role for role in member.roles if role.id in WHITELIST_ROLES]
 
 
-def whitelist_view(member, account, notice="", accepted=False):
+def whitelist_view(member, account, notice="", accepted=False, retry=False):
     ui = discord.ui
     roles = eligible_roles(member)
     available = [role.mention for role in member.guild.roles if role.id in WHITELIST_ROLES]
@@ -957,7 +957,8 @@ def whitelist_view(member, account, notice="", accepted=False):
         status += f"\n{yes}  **Linked** · [@{name}](https://www.roblox.com/users/{uid}/profile)"
     else:
         uid = 0
-        status += f"\n{no}  **Link unconfirmed** · Verify with Monolith, then reopen this menu."
+        status += ("\n**Roblox lookup delayed** · Select **Check Status** to try again." if retry
+                   else f"\n{no}  **Link unconfirmed** · Verify with Monolith, then reopen this menu.")
 
     row = ui.ActionRow(ui.Button(label="Join Group", emoji=icons.get("group"), url=WHITELIST_URL))
     steps = ("1. Select **Join Group** and request to join with your linked Roblox account.\n"
@@ -971,6 +972,9 @@ def whitelist_view(member, account, notice="", accepted=False):
     row.add_item(ui.Button(label="Accepted" if accepted else "Accept Me", emoji=icons.get("qualified"),
                            style=discord.ButtonStyle.secondary, disabled=not enabled,
                            custom_id=f"{WHITELIST_ACCEPT}{member.id}:{uid}:{WHITELIST_GROUP}"))
+    if retry:
+        row.add_item(ui.Button(label="Check Status", style=discord.ButtonStyle.secondary,
+                               custom_id=f"{WHITELIST_ACCEPT}{member.id}:retry"))
     card = ui.Container(
         ui.MediaGallery().add_item(media=art_url(WHITELIST_TOP)),
         ui.TextDisplay(dashboard_heading("Whitelisted Roblox Group")),
@@ -985,6 +989,27 @@ def whitelist_view(member, account, notice="", accepted=False):
     view = ui.LayoutView(timeout=None)
     view.add_item(card)
     return view, art_files(WHITELIST_TOP, FOOTER)
+
+
+async def check_whitelist_access():
+    # Read-only. Never log the API key, account data or pending requests.
+    key = os.getenv("ROBLOX_API_KEY")
+    if not key:
+        return
+    url = f"https://apis.roblox.com/cloud/v2/groups/{WHITELIST_GROUP}/join-requests"
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=7)) as session:
+            async with session.get(url, headers={"x-api-key": key}, allow_redirects=False,
+                                   params={"maxPageSize": 1, "filter": "user == 'users/1'"}) as r:
+                if r.status == 200 and isinstance(await r.json(), dict):
+                    logging.info("Roblox whitelist read access confirmed for group %s", WHITELIST_GROUP)
+                else:
+                    body = (await r.text()).lower()
+                    reason = next((s for s in ("ip address", "scope", "permission", "invalid api key",
+                                                "expired", "filter") if s in body), "unknown")
+                    logging.warning("Roblox whitelist read check HTTP %s (%s)", r.status, reason)
+    except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
+        logging.warning("Roblox whitelist read check unavailable (%s)", type(exc).__name__)
 
 
 async def approve_pending(member, uid):
@@ -1025,13 +1050,19 @@ async def whitelist_action(i, key=None):
         return await i.response.send_message("Your request is already being checked.", ephemeral=True)
     accepting.add(i.user.id)
     try:
-        await i.response.defer(ephemeral=True, thinking=not key)
+        refresh = key == f"{WHITELIST_ACCEPT}{i.user.id}:retry"
+        approving = bool(key and not refresh)
+        if approving:
+            await i.response.defer(thinking=False)
         member, account, notice, accepted = i.user, None, "", False
+        retry = False
         try:
-            async with asyncio.timeout(22):
-                member = await i.guild.fetch_member(i.user.id)
+            # Answer the select directly so a blocked webhook edit cannot strand a loading message.
+            async with asyncio.timeout(22 if approving else 1.55):
+                if approving:
+                    member = await i.guild.fetch_member(i.user.id)
                 account = await linked_account(i.guild, i.user.id)
-                if key and account and eligible_roles(member):
+                if approving and account and eligible_roles(member):
                     uid = int(account["id"])
                     if key != f"{WHITELIST_ACCEPT}{member.id}:{uid}:{WHITELIST_GROUP}":
                         notice = "Your account or group changed. Review your details before trying again."
@@ -1039,9 +1070,15 @@ async def whitelist_action(i, key=None):
                         notice, accepted = await approve_pending(member, uid)
         except (discord.HTTPException, aiohttp.ClientError, TimeoutError, ValueError, KeyError, TypeError) as exc:
             logging.warning("Whitelist status unavailable (%s)", type(exc).__name__)
-            notice = "Couldn’t confirm your status. Check Roblox and try again shortly."
-        view, files = whitelist_view(member, account, notice, accepted)
-        await i.edit_original_response(view=view, attachments=files, allowed_mentions=discord.AllowedMentions.none())
+            retry = not account
+            if approving:
+                notice = "Couldn’t confirm your status. Check Roblox and try again shortly."
+        view, files = whitelist_view(member, account, notice, accepted, retry)
+        if not key:
+            return await i.response.send_message(view=view, files=files, ephemeral=True,
+                                                 allowed_mentions=discord.AllowedMentions.none())
+        edit = i.edit_original_response if approving else i.response.edit_message
+        await edit(view=view, attachments=files, allowed_mentions=discord.AllowedMentions.none())
     finally:
         accepting.discard(i.user.id)
 
@@ -1896,7 +1933,7 @@ async def on_ready():
             logging.info("Transcript visible to everyone: %s", dest.permissions_for(dest.guild.default_role).view_channel)
         else:
             logging.warning("Transcript channel cached: %s", bool(bot.get_channel(TRANSCRIPT_CHANNEL)))
-    await asyncio.gather(get_banner(), load_artwork("verification", VERIFY_BANNER), load_artwork("ticket-footer", FOOTER),
+    await asyncio.gather(check_whitelist_access(), get_banner(), load_artwork("verification", VERIFY_BANNER), load_artwork("ticket-footer", FOOTER),
                          load_discord_artwork("notifications", NOTIFICATIONS_TOP, 1585385020166639838),
                          load_discord_artwork("transcript-banner", TRANSCRIPT_TOP, 1586079388225511614),
                          load_artwork("dashboard", DASHBOARD_TOP),
