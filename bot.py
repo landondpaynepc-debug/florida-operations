@@ -1,5 +1,6 @@
 import html
 import re
+import signal
 import io
 import asyncio
 import logging
@@ -93,6 +94,7 @@ def ticket_view(ch, member, role, name, result, title, answers, banner):
             card.add_item(answer(label, value))
     card.add_item(ui.Separator())
     card.add_item(profile(name, result))
+    card.add_item(ui.TextDisplay("-# Staff save a transcript when this ticket closes."))
     card.add_item(ui.ActionRow(
         ui.Button(label="Claim",style=discord.ButtonStyle.success,custom_id="fsrp:claim:"+key),
         ui.Button(label="Close",style=discord.ButtonStyle.danger,custom_id="fsrp:close:"+key)))
@@ -269,7 +271,7 @@ def log_channel(guild):
 async def save_ticket(i, channel, state, destination, reason):
     owner, level, _ = state
     number = str(channel.id)[-6:]
-    kind = channel.name.split("-ticket-")[0]
+    kind = next((key for key, slug in CHANNEL_NAMES.items() if channel.name.startswith(slug + "-")), channel.name.split("-ticket-")[0])
     title = f"Ticket #{number} \u00b7 {FORMS[kind][0] if kind in FORMS else 'Assistance'}"
     if level:
         title += f" / {TEAMS[level][1]}"
@@ -382,6 +384,17 @@ def is_staff(member):
     return member.guild_permissions.administrator or any(member.get_role(rid) for rid, _ in TEAMS)
 
 
+@bot.command()
+@commands.guild_only()
+async def say(ctx, *, message: str = ""):
+    if not is_staff(ctx.author):
+        return await ctx.send("Only staff can use !say.", delete_after=6)
+    message = message.strip()
+    if not message or len(message) > 2000:
+        return await ctx.send("Use !say followed by a message of up to 2,000 characters.", delete_after=8)
+    await ctx.send(message, allowed_mentions=discord.AllowedMentions.none(), nonce=str(ctx.message.id))
+
+
 def ticket_state(channel):
     # Original tickets have only the first three fields and start at Staff.
     parts = (getattr(channel, "topic", None) or "").split(":")
@@ -481,7 +494,7 @@ def is_assistance_panel(message, bot_id):
     items = card.get("components", [])
     return (card["type"] == 17
             and any(item.get("content", "").startswith(("**How can we assist you?**", f"## {MAILBOX}  Support & Assistance")) for item in items)
-            and any(item.get("accessory", {}).get("custom_id") == f"fsrp:open:{STAFF_ID}:{CATEGORY_ID}"
+            and any(item.get("accessory", {}).get("custom_id") in OPEN_IDS
                     for item in items))
 
 
@@ -590,10 +603,19 @@ FORMS = {
 }
 
 
+OPEN_IDS = (f"flmenu:open:{STAFF_ID}:{CATEGORY_ID}", f"fsrp:open:{STAFF_ID}:{CATEGORY_ID}")
+CHANNEL_NAMES = {"question": "question", "report": "report", "appeal": "appeal", "purchase": "claim-purchase"}
+
+
+def ticket_name(kind, username, user_id):
+    slug = re.sub(r"[^a-z0-9_-]+", "-", username.lower()).strip("-")
+    return f"{CHANNEL_NAMES[kind]}-{slug or user_id}"
+
+
 def assistance_view(url="attachment://" + BANNER_NAME):
     ui = discord.ui
     control = ui.Button(label="Open", style=discord.ButtonStyle.secondary, emoji=MAILBOX,
-                        custom_id=f"fsrp:open:{STAFF_ID}:{CATEGORY_ID}")
+                        custom_id=OPEN_IDS[0])
     card = ui.Container(
         ui.MediaGallery().add_item(media=url),
         ui.TextDisplay(f"## {MAILBOX}  Support & Assistance"),
@@ -610,8 +632,9 @@ def assistance_view(url="attachment://" + BANNER_NAME):
 def category_menu(owner):
     view = discord.ui.View(timeout=180)
     for kind, (label, _) in FORMS.items():
-        view.add_item(discord.ui.Button(label=label, style=discord.ButtonStyle.secondary,
-                                        custom_id=f"fsrp:form:{kind}:{owner}"))
+        style = discord.ButtonStyle.primary if kind == "question" else discord.ButtonStyle.secondary
+        view.add_item(discord.ui.Button(label=label, style=style, row=1 if kind == "purchase" else 0,
+                                        custom_id=f"flmenu:form:{kind}:{owner}"))
     return view
 
 
@@ -681,7 +704,7 @@ class Request(discord.ui.Modal):
         perms = {g.default_role:discord.PermissionOverwrite(view_channel=False),role:access,i.user:access,
                  g.me:discord.PermissionOverwrite(view_channel=True,send_messages=True,read_message_history=True,
                      attach_files=True,embed_links=True,manage_channels=True,manage_roles=True)}
-        ch = await g.create_text_channel(f"{self.kind}-ticket-{i.user.id}",category=cat,topic=topic+str(role.id),overwrites=perms)
+        ch = await g.create_text_channel(ticket_name(self.kind, i.user.name, i.user.id),category=cat,topic=topic+str(role.id),overwrites=perms)
         try:
             view = ticket_view(ch,i.user,role,name,result,self.title,[(label, field.value) for label, field in self.answers],banner)
             await ch.send(files=files, view=view, allowed_mentions=ping_only(role))
@@ -700,16 +723,18 @@ async def on_interaction(i):
     if i.type != discord.InteractionType.component or not i.guild or i.message.author.id != bot.user.id:
         return
     key = i.data.get("custom_id","")
-    if not key.startswith("fsrp:"):
+    if not key.startswith(("fsrp:", "flmenu:")) or key.count(":") != 3:
         return
     _,action,rid,target = key.split(":")
     if action == "high":
         return await i.response.send_message("Please use the mailbox icon to open an Assistance ticket.", ephemeral=True)
-    if action == "open":
+    if key in OPEN_IDS:
         return await i.response.send_message(
-            "\U0001f44b What can I help you with today?\n-# Staff save a transcript when the ticket closes.",
+            "\U0001f44b What can I help you with today?",
             ephemeral=True, view=category_menu(i.user.id))
-    if action == "form" and rid in FORMS and target == str(i.user.id):
+    if action == "form":
+        if rid not in FORMS or target != str(i.user.id):
+            return await i.response.send_message("Please select Open to start your own request.", ephemeral=True)
         return await i.response.send_modal(Request(STAFF_ID, CATEGORY_ID, i.message, rid))
     if not is_staff(i.user):
         return await i.response.send_message("Only staff can claim or close tickets.",ephemeral=True)
@@ -750,8 +775,14 @@ async def main():
     runner = web.AppRunner(app)
     await runner.setup()
     await web.TCPSite(runner,"0.0.0.0",int(os.getenv("PORT","10000"))).start()
-    async with bot:
-        await bot.start(token)
+    # Disconnect promptly when Render retires a worker during a rolling deploy.
+    if os.name != "nt":
+        asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, lambda: asyncio.create_task(bot.close()))
+    try:
+        async with bot:
+            await bot.start(token)
+    finally:
+        await runner.cleanup()
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
