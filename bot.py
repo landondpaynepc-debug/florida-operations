@@ -1099,7 +1099,7 @@ VERIFY_WINDOW = 900
 verification_jobs = {}
 
 
-def link_panel(guild, owner):
+def link_panel(guild, owner, status=None):
     ui = discord.ui
     view = ui.LayoutView(timeout=None)
     url = f"https://docksys.xyz/verify?discordId={owner}"
@@ -1109,7 +1109,7 @@ def link_panel(guild, owner):
         ui.TextDisplay(
             f"**{clean(guild.name)}**\nUse your personal link to connect Roblox to your Discord account. "
             "Once Dock updates your verification in the server, I'll send you a **Confirm Account** button here.\n\n"
-            "If you've finished and haven't received the button, select **Check Status**."),
+            + (status or "If you've finished and haven't received the button, select **Check Status**.")),
         ui.ActionRow(
             ui.Button(label="Verify with Dock", url=url),
             ui.Button(label="Check Status", style=discord.ButtonStyle.secondary,
@@ -1279,7 +1279,9 @@ async def begin_verification(i):
     except discord.Forbidden:
         await status_update(i, "I couldn't send you a DM. Allow direct messages from this server and try again.")
     except (LinkUnavailable, discord.HTTPException, aiohttp.ClientError, TimeoutError, ValueError, KeyError) as exc:
-        logging.warning("Verification unavailable: %s", type(exc).__name__)
+        logging.warning("Verification unavailable: %s (code %s)", type(exc).__name__, getattr(exc, "code", None))
+        if isinstance(exc, discord.NotFound) and exc.code == 10062:
+            return
         await status_update(i, "I couldn't check your Dock account. Please try again or open an Assistance ticket.")
     finally:
         verifying.discard(i.user.id)
@@ -1303,6 +1305,15 @@ async def apply_verified(member, account):
     return f"You're verified in **{clean(guild.name)}** as **{clean(account['name'])}**."
 
 
+async def verification_notice(i, guild, text):
+    try:
+        await i.message.edit(view=link_panel(guild, i.user.id, text),
+                             attachments=art_files(VERIFY_BANNER, FOOTER),
+                             allowed_mentions=discord.AllowedMentions.none())
+    except discord.HTTPException as exc:
+        logging.warning("Verification notice failed (Discord code %s)", exc.code)
+
+
 async def confirm_verification(i, key):
     parts = key.split(":")
     if (i.guild or len(parts) != 5 or parts[3] != str(i.user.id)
@@ -1322,10 +1333,16 @@ async def confirm_verification(i, key):
         return await i.response.send_message("Your request is already in progress.")
     verifying.add(i.user.id)
     try:
-        await i.response.defer()
+        try:
+            await i.response.defer()
+        except discord.HTTPException as exc:
+            # During a rolling deployment only the worker that acknowledged
+            # the interaction should continue. A stale click is not a failed link.
+            logging.warning("Verification interaction acknowledgement failed (Discord code %s)", exc.code)
+            return
         account = await linked_account(guild, i.user.id)
         if not account:
-            return await i.user.send("I haven't detected a verified profile yet. Finish linking through Dock and select **Check Status**. If you need help, open an Assistance ticket.")
+            return await verification_notice(i, guild, "**Waiting for Dock.** If you completed the link, allow a moment for the server to sync. Your account has not been changed.")
         if parts[1] == "retry":
             await send_confirmation(guild, i.user, account, i.message)
             if job:
@@ -1340,8 +1357,8 @@ async def confirm_verification(i, key):
         result.add_item(discord.ui.Container(discord.ui.TextDisplay(text)))
         await i.message.edit(view=result, attachments=[])
     except (LinkUnavailable, discord.HTTPException, aiohttp.ClientError, TimeoutError, ValueError, KeyError) as exc:
-        logging.warning("Account confirmation failed: %s", type(exc).__name__)
-        await i.user.send("Verification could not finish. Try again or contact staff through Assistance.")
+        logging.warning("Account confirmation failed: %s (code %s)", type(exc).__name__, getattr(exc, "code", getattr(exc,"status", None)))
+        await verification_notice(i, guild, "**Status unavailable.** Select Check Status to retry. If this continues, contact Assistance.")
     finally:
         verifying.discard(i.user.id)
 
