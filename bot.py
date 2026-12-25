@@ -131,7 +131,7 @@ async def claim(i):
 
 
 TRANSCRIPT_CHANNEL = 1537425707049685006
-TRANSCRIPT_TOP = "https://images-ext-1.discordapp.net/external/BiLyudXXvHyhLD6l65nYo6n8oYKocVmEHSR5gi86J50/https/config.monolithtech.cc/api/public/banners/2d7372a1ba9c99a7/3e479429fea548ff56d9aac204e008177cd7bf57d125c530441274ab4550a733.png?format=webp&quality=lossless"
+TRANSCRIPT_TOP = "https://media.discordapp.net/attachments/1584354612591337492/1586079388225511614/Sessions_copy_8.png?ex=6b2fff0a&is=6b2ead8a&hm=dd36db66e8ac42b91176ebc4c6396a5d340a6e0d9c35dac42dc6b97af8da5636&format=webp&quality=lossless&width=512&height=153"
 FOOTER = "https://images-ext-1.discordapp.net/external/z-kvM2WfqGjSBjl1HwwupSvsFGIG-0jJ-01Yy7WjdPk/https/config.monolithtech.cc/api/public/banners/c089d21450dc4174/cd8fd37f084040359570b5e1395911738046b1aaa6514b02eddceff248bf4c6e.png?format=webp&quality=lossless&width=2048&height=103"
 artwork = {}
 closing = set()
@@ -770,33 +770,35 @@ def match_icons(guild):
     logging.info("Notification icons: %s", [icons[k].name if k in icons else "fallback" for k in PING_ICONS])
 
 
-async def load_notifications():
-    if NOTIFICATIONS_TOP in artwork:
+async def load_discord_artwork(label, url, attachment_id):
+    if url in artwork:
         return
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as session:
-            async with session.get(NOTIFICATIONS_TOP) as response:
+            async with session.get(url) as response:
                 if response.status == 200 and response.content_type in ("image/webp", "image/png"):
                     data = await response.read()
-                    if data:
-                        artwork[NOTIFICATIONS_TOP] = ("notifications." + response.content_type.split("/")[-1], data)
-                        logging.info("Loaded Notifications banner (%d bytes)", len(data))
+                    if data and len(data) < 8_000_000:
+                        artwork[url] = (f"{label}.{response.content_type.split('/')[-1]}", data)
+                        logging.info("Loaded %s artwork (%d bytes)", label, len(data))
                         return
     except (aiohttp.ClientError, TimeoutError):
         pass
     room = bot.get_channel(1584354612591337492)
     if room:
         try:
-            around = discord.Object(id=1585385020166639838)
+            around = discord.Object(id=attachment_id)
             async for msg in room.history(limit=100, around=around):
                 for a in msg.attachments:
-                    if a.id == around.id:
-                        artwork[NOTIFICATIONS_TOP] = ("notifications.png", await a.read())
-                        logging.info("Restored Notifications banner from Discord")
-                        return
+                    if a.id == attachment_id and a.size < 8_000_000:
+                        data = await a.read()
+                        if data:
+                            artwork[url] = (f"{label}.png", data)
+                            logging.info("Restored %s artwork from Discord", label)
+                            return
         except (discord.HTTPException, aiohttp.ClientError, TimeoutError):
             pass
-    logging.warning("Notifications artwork unavailable, using original URL")
+    logging.warning("%s artwork unavailable, using original URL", label)
 
 
 PING_ROLES = (
@@ -1767,8 +1769,9 @@ async def on_ready():
             logging.info("Transcript visible to everyone: %s", dest.permissions_for(dest.guild.default_role).view_channel)
         else:
             logging.warning("Transcript channel cached: %s", bool(bot.get_channel(TRANSCRIPT_CHANNEL)))
-    await asyncio.gather(get_banner(), load_notifications(), load_artwork("verification", VERIFY_BANNER), load_artwork("ticket-footer", FOOTER),
-                         load_artwork("transcript-banner", TRANSCRIPT_TOP),
+    await asyncio.gather(get_banner(), load_artwork("verification", VERIFY_BANNER), load_artwork("ticket-footer", FOOTER),
+                         load_discord_artwork("notifications", NOTIFICATIONS_TOP, 1585385020166639838),
+                         load_discord_artwork("transcript-banner", TRANSCRIPT_TOP, 1586079388225511614),
                          load_artwork("dashboard", DASHBOARD_TOP),
                          load_artwork("discord-regulations", REGULATIONS_TOP))
 
