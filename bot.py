@@ -11,6 +11,8 @@ intents = discord.Intents.default()
 intents.message_content = True
 bot = commands.Bot(command_prefix="!", intents=intents, help_command=None,
                    allowed_mentions=discord.AllowedMentions.none())
+STAFF_ID = 1584366487324336138
+CATEGORY_ID = 1584353446163648602
 pending = set()
 color = 0xAC7951
 
@@ -40,8 +42,8 @@ def clean(value):
     return discord.utils.escape_markdown(value.strip())[:1024] or "None provided"
 
 def details(member, name, concern, notes, result):
-    e = discord.Embed(title="Florida State Roleplay  Assistance", color=color,
-                      description=f"Opened by {member.mention}  �  {member.id}")
+    e = discord.Embed(title="Florida State Roleplay | Assistance", color=color,
+                      description=f"Opened by {member.mention}  |  {member.id}")
     if result:
         u, extra = result
         uid = u["id"]
@@ -65,7 +67,7 @@ def details(member, name, concern, notes, result):
         e.add_field(name="Roblox lookup unavailable", value=clean(name),inline=False)
     e.add_field(name="Concern",value=clean(concern),inline=False)
     e.add_field(name="Additional information",value=clean(notes),inline=False)
-    e.set_footer(text="Username supplied by requester  Account ownership unverified")
+    e.set_footer(text="Username supplied by requester | Account ownership unverified")
     return e
 
 def button(label, key, style):
@@ -73,19 +75,30 @@ def button(label, key, style):
     view.add_item(discord.ui.Button(label=label,custom_id=key,style=style))
     return view
 
+async def branded(files, embed):
+    if not files:
+        return {"embed": embed}
+    file = await files[0].to_file(filename="assistance." + files[0].filename.split(".")[-1])
+    banner = discord.Embed().set_image(url="attachment://" + file.filename)
+    return {"file": file, "embeds": [banner, embed]}
+
 @bot.command()
 @commands.guild_only()
 @commands.has_guild_permissions(administrator=True)
-async def ticketpanel(ctx, staff: discord.Role, category: discord.CategoryChannel):
-    if staff.is_default() or staff.managed:
+async def ticketpanel(ctx):
+    staff = ctx.guild.get_role(STAFF_ID)
+    category = ctx.guild.get_channel(CATEGORY_ID)
+    if not isinstance(category, discord.CategoryChannel):
+        return await ctx.send(f"I cannot find ticket category {CATEGORY_ID}. Check the category ID and my access.")
+    if not staff or staff.is_default() or staff.managed:
         return await ctx.send("Choose a dedicated staff role.")
     files = ctx.message.attachments
-    if not files or files[0].content_type not in ("image/webp","image/png","image/jpeg") or files[0].size > 8*1024**2:
+    if files and (files[0].content_type not in ("image/webp","image/png","image/jpeg") or files[0].size > 8*1024**2):
         return await ctx.send("Attach the Assistance banner (WebP, PNG or JPEG up to 8 MB).")
     intro = discord.Embed(title="How can we help?",color=color,
         description="Select **Open Ticket** to contact Florida State Roleplay staff privately. Have your Roblox username ready. Never share passwords or verification codes.")
-    banner = discord.Embed().set_image(url="attachment://"+files[0].filename)
-    await ctx.send(file=await files[0].to_file(),embeds=[banner,intro],
+    options = await branded(files, intro)
+    await ctx.send(**options,
         view=button("Open Ticket",f"fsrp:open:{staff.id}:{category.id}",discord.ButtonStyle.primary))
 
 @ticketpanel.error
@@ -93,11 +106,11 @@ async def panel_error(ctx,error):
     if isinstance(error,commands.MissingPermissions):
         return await ctx.send("Only administrators can post this panel.")
     if isinstance(error,commands.UserInputError):
-        return await ctx.send("Use !ticketpanel @Staff CATEGORY_ID with the Assistance banner attached.")
+        return await ctx.send("Use !ticketpanel with the Assistance banner attached.")
     logging.error("Panel failure: %s",error)
     await ctx.send("Could not post the panel. Check my channel and attachment permissions.")
 
-class Request(discord.ui.Modal,title="Florida State Roleplay  Assistance"):
+class Request(discord.ui.Modal,title="Florida State Roleplay | Assistance"):
     username = discord.ui.TextInput(label="What's your Roblox username?",max_length=20,min_length=3)
     concern = discord.ui.TextInput(label="What is your concern?",style=discord.TextStyle.paragraph,max_length=512)
     notes = discord.ui.TextInput(label="Is there anything else we need to know?",required=False,
@@ -139,15 +152,14 @@ class Request(discord.ui.Modal,title="Florida State Roleplay  Assistance"):
             result = None
         embed = details(i.user,name,self.concern.value,self.notes.value,result)
         panel = await self.panel.channel.fetch_message(self.panel.id)
-        file = await panel.attachments[0].to_file()
-        banner = discord.Embed().set_image(url="attachment://"+file.filename)
+        options = await branded(panel.attachments, embed)
         access = discord.PermissionOverwrite(view_channel=True,send_messages=True,read_message_history=True,attach_files=True)
         perms = {g.default_role:discord.PermissionOverwrite(view_channel=False),role:access,i.user:access,
                  g.me:discord.PermissionOverwrite(view_channel=True,send_messages=True,read_message_history=True,
                      attach_files=True,embed_links=True,manage_channels=True,manage_roles=True)}
         ch = await g.create_text_channel(f"ticket-{i.user.id}",category=cat,topic=topic+str(role.id),overwrites=perms)
         try:
-            await ch.send(file=file,embeds=[banner,embed],view=button("Close Ticket",f"fsrp:close:{role.id}:{i.user.id}",discord.ButtonStyle.danger))
+            await ch.send(**options,view=button("Close Ticket",f"fsrp:close:{role.id}:{i.user.id}",discord.ButtonStyle.danger))
         except discord.HTTPException:
             await ch.delete(reason="Ticket opening failed")
             raise
@@ -166,7 +178,7 @@ async def on_interaction(i):
         return
     _,action,rid,target = key.split(":")
     if action == "open":
-        return await i.response.send_modal(Request(int(rid),int(target),i.message))
+        return await i.response.send_modal(Request(STAFF_ID,CATEGORY_ID,i.message))
     if not (i.user.guild_permissions.administrator or i.user.get_role(int(rid))):
         return await i.response.send_message("Only staff can close tickets.",ephemeral=True)
     if i.channel.topic != f"fsrp:{target}:{rid}":
