@@ -650,7 +650,7 @@ DASH_OPTIONS = (
     ("discord", "Discord Rules", "Read before posting in Discord."),
     ("game", "In-Game Rules", "Read before joining an ER:LC session."),
     ("group", "Whitelisted Group", "Temporarily unavailable."),
-    ("notifications", "Notifications", "Temporarily unavailable."),
+    ("notifications", "Notifications", "Choose which pings you receive."),
 )
 
 DISCORD_RULES = (
@@ -702,7 +702,7 @@ def dashboard_view():
         ui.MediaGallery().add_item(media=art_url(DASHBOARD_TOP)),
         ui.TextDisplay(dashboard_heading("Welcome to Florida State Roleplay")),
         ui.Separator(),
-        ui.TextDisplay("Read the **Discord Rules** before posting and the **In-Game Rules** before joining an ER:LC session. Choose a section below to view it privately."),
+        ui.TextDisplay("Read the **Discord Rules** before posting and the **In-Game Rules** before joining an ER:LC session. Select **Notifications** to choose your pings."),
         ui.ActionRow(menu),
         footer(),
     )
@@ -739,11 +739,132 @@ def dashboard_page(key):
     return view, art_files(*art)
 
 
+PING_ROLES = (
+    1584365326261424209, 1584365313154220122, 1584365274172231831,
+    1584365130664255488, 1584365382284738622, 1584365479378558986,
+)
+PING_PREFIX = "florida:ping:"
+changing_notifications = set()
+
+
+def can_assign_ping(role):
+    if not role or role.id not in PING_ROLES or not role.is_assignable():
+        return False
+    p = role.permissions
+    return (role.guild.me.guild_permissions.manage_roles
+            and not (p.administrator or p.manage_roles or p.manage_guild
+                     or p.ban_members or p.kick_members or p.moderate_members))
+
+
+def notification_page(member, selected=None, notice=None):
+    ui = discord.ui
+    if selected is None:
+        selected = {r.id for r in member.roles}
+    card = ui.Container(
+        ui.TextDisplay(dashboard_heading("Notifications")),
+        ui.TextDisplay("Select a role to receive its pings. Green buttons show your current roles. Select one again to remove it."),
+        ui.Separator(),
+    )
+    unavailable = False
+    for start in range(0, len(PING_ROLES), 3):
+        row = ui.ActionRow()
+        for index, rid in enumerate(PING_ROLES[start:start+3], start+1):
+            role = member.guild.get_role(rid)
+            enabled = rid in selected
+            action = "remove" if enabled else "add"
+            available = can_assign_ping(role)
+            unavailable |= not available
+            label = role.name if role else f"Unavailable role {index}"
+            row.add_item(ui.Button(
+                label=label[:80], disabled=not available,
+                style=discord.ButtonStyle.success if enabled else discord.ButtonStyle.secondary,
+                custom_id=f"{PING_PREFIX}{member.id}:{rid}:{action}",
+            ))
+        card.add_item(row)
+    if unavailable:
+        card.add_item(ui.TextDisplay("-# A disabled role needs attention from a server administrator."))
+    if notice:
+        card.add_item(ui.TextDisplay(notice))
+    card.add_item(footer())
+    view = ui.LayoutView(timeout=None)
+    view.add_item(card)
+    return view, art_files(FOOTER)
+
+
+async def change_notification(i, key):
+    parts = key.removeprefix(PING_PREFIX).split(":")
+    if (len(parts) != 3 or parts[0] != str(i.user.id)
+            or parts[1] not in {str(r) for r in PING_ROLES} or parts[2] not in ("add", "remove")):
+        return await i.response.send_message("Open Notifications from your dashboard.", ephemeral=True)
+    rid = int(parts[1])
+    role = i.guild.get_role(rid)
+    if not can_assign_ping(role):
+        return await i.response.send_message("I cannot manage this notification role. Please contact staff.", ephemeral=True)
+    lock_key = (i.guild.id, i.user.id)
+    if lock_key in changing_notifications:
+        return await i.response.send_message("Your previous selection is still saving. Please try again shortly.", ephemeral=True)
+    changing_notifications.add(lock_key)
+    try:
+        selected = {r.id for r in i.user.roles}
+        add = parts[2] == "add"
+        notice = None
+        if add != (rid in selected):
+            # The action in the button ID makes a repeated click safe across workers.
+            update = i.user.add_roles if add else i.user.remove_roles
+            task = asyncio.create_task(update(role, reason="Member notification preference", atomic=True))
+            try:
+                done, _ = await asyncio.wait({task}, timeout=1.4)
+                if not done:
+                    await i.response.defer()
+                await task
+            except (discord.HTTPException, aiohttp.ClientError, TimeoutError) as exc:
+                logging.warning("Notification role %s failed: %s", rid, getattr(exc, "status", type(exc).__name__))
+                notice = "I couldn't update this role. Please try again or contact staff."
+            else:
+                if add:
+                    selected.add(rid)
+                else:
+                    selected.discard(rid)
+                notice = f"{'Added' if add else 'Removed'} **{discord.utils.escape_markdown(role.name)}**."
+        view, files = notification_page(i.user, selected, notice)
+        edit = i.edit_original_response if i.response.is_done() else i.response.edit_message
+        await edit(view=view, attachments=files, allowed_mentions=discord.AllowedMentions.none())
+    finally:
+        changing_notifications.discard(lock_key)
+
+
+async def refresh_notification_menu(guild):
+    # Migrate the bot's old disabled option in place, without posting a new message.
+    for channel in guild.text_channels:
+        if "dashboard" not in channel.name.lower():
+            continue
+        perms = channel.permissions_for(guild.me)
+        if not (perms.view_channel and perms.read_message_history):
+            continue
+        try:
+            async for message in channel.history(limit=100):
+                if not is_dashboard(message, bot.user.id):
+                    continue
+                view = discord.ui.LayoutView.from_message(message, timeout=None)
+                menu = next((item for item in view.walk_children()
+                             if getattr(item, "custom_id", None) == DASH_MENU), None)
+                if menu and any(opt.value == "notifications" and opt.description == "Temporarily unavailable."
+                                for opt in menu.options):
+                    await message.edit(view=dashboard_view(), attachments=art_files(DASHBOARD_TOP, FOOTER))
+                    logging.info("Refreshed notification menu on existing dashboard")
+                break
+        except discord.HTTPException as exc:
+            logging.warning("Dashboard refresh unavailable: %s", exc.status)
+
+
 async def select_dashboard(i):
     values = i.data.get("values", [])
     if len(values) != 1 or values[0] not in {key for key, _, _ in DASH_OPTIONS}:
         return await i.response.send_message("Please select a dashboard section.", ephemeral=True)
-    view, files = dashboard_page(values[0])
+    if values[0] == "notifications":
+        view, files = notification_page(i.user)
+    else:
+        view, files = dashboard_page(values[0])
     await i.response.send_message(view=view, files=files, ephemeral=True,
                                   allowed_mentions=discord.AllowedMentions.none())
     # Reset the selection without replacing the panel or its uploaded artwork.
@@ -936,6 +1057,8 @@ async def on_interaction(i):
     if i.type != discord.InteractionType.component or not i.guild or i.message.author.id != bot.user.id:
         return
     key = i.data.get("custom_id","")
+    if key.startswith(PING_PREFIX):
+        return await change_notification(i, key)
     if key == DASH_MENU:
         return await select_dashboard(i)
     if not key.startswith(("fsrp:", "flmenu:")) or key.count(":") != 3:
@@ -981,6 +1104,12 @@ async def on_ready():
                          load_artwork("transcript-banner", TRANSCRIPT_TOP),
                          load_artwork("dashboard", DASHBOARD_TOP),
                          load_artwork("discord-regulations", REGULATIONS_TOP))
+
+    if category:
+        for rid in PING_ROLES:
+            role = category.guild.get_role(rid)
+            logging.info("Notification role %s (%s) assignable: %s", rid, role.name if role else "missing", can_assign_ping(role))
+        await refresh_notification_menu(category.guild)
 
     if category and dest and dest.permissions_for(dest.guild.me).read_message_history:
         # Check the representation returned by Discord without downloading transcript contents.
