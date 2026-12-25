@@ -14,6 +14,12 @@ bot = commands.Bot(command_prefix="!", intents=intents, help_command=None,
                    allowed_mentions=discord.AllowedMentions.none())
 STAFF_ID = 1584366487324336138
 CATEGORY_ID = 1584353446163648602
+TEAMS = (
+    (STAFF_ID, "Staff"),
+    (1584379891183263806, "Management"),
+    (1584379273496760360, "Directive Team"),
+)
+route_lock = asyncio.Lock()
 pending = set()
 color = 0xAC7951
 
@@ -77,7 +83,7 @@ def ticket_view(ch, member, role, name, result, concern, notes, banner):
         ui.MediaGallery().add_item(media=banner),
         ui.TextDisplay(f"## Assistance \u00b7 #{number}\nThank you for reaching out. A staff member will review your request shortly."),
         ui.Separator(),
-        ui.TextDisplay(f"**Opened by**  {member.mention}  \u00b7  \u0060{member.id}\u0060\n**Opened**  <t:{opened}:R>"),
+        ui.TextDisplay(f"**Opened by**  {member.mention}  \u00b7  \u0060{member.id}\u0060\n**Opened**  <t:{opened}:R>\n**Staff**  {role.mention}"),
         ui.Separator(),
         answer("Inquiry", concern),
     )
@@ -133,6 +139,96 @@ async def on_message(message):
     except discord.HTTPException as exc:
         logging.warning("Command deletion failed in channel %s (HTTP %s)", message.channel.id, exc.status)
     await bot.invoke(ctx)
+
+
+def ping_only(role):
+    return discord.AllowedMentions(everyone=False, users=False, roles=[role], replied_user=False)
+
+
+async def check_ping(channel, role):
+    if not role.mentionable and not channel.permissions_for(channel.guild.me).mention_everyone:
+        logging.warning("Missing role mention permission in %s for %s", channel.id, role.id)
+        try:
+            await channel.send(f"I couldn't notify **{role.name}**. An admin needs to allow me to mention this role.",
+                               allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException:
+            logging.warning("Could not send role permission notice in %s", channel.id)
+
+
+def is_staff(member):
+    return member.guild_permissions.administrator or any(member.get_role(rid) for rid, _ in TEAMS)
+
+
+def ticket_state(channel):
+    # Original tickets have only the first three fields and start at Staff.
+    parts = (getattr(channel, "topic", None) or "").split(":")
+    if (len(parts) not in (3, 5) or parts[0] != "fsrp" or not parts[1].isdigit()
+            or parts[2] != str(STAFF_ID)):
+        return None
+    if len(parts) == 3:
+        return parts[1], 0, 0
+    if parts[3] not in ("0", "1", "2") or not parts[4].isdigit():
+        return None
+    return parts[1], int(parts[3]), int(parts[4])
+
+
+async def route_ticket(ctx, step):
+    if not is_staff(ctx.author):
+        return await ctx.send("Only staff can change a ticket's support level.", delete_after=8)
+    if not isinstance(ctx.channel, discord.TextChannel) or ctx.channel.category_id != CATEGORY_ID:
+        return await ctx.send("Use this command inside an active Assistance ticket.", delete_after=8)
+    async with route_lock:
+        try:
+            channel = await ctx.guild.fetch_channel(ctx.channel.id)
+            state = ticket_state(channel)
+            if not state or channel.category_id != CATEGORY_ID:
+                return await ctx.send("This channel is not an active Assistance ticket.", delete_after=8)
+            owner, level, last_command = state
+            if ctx.message.id <= last_command:
+                return
+            new_level = level + step
+            if not 0 <= new_level < len(TEAMS):
+                return await ctx.send(f"This ticket is already at the **{TEAMS[level][1]}** level.", delete_after=8)
+            role_id, name = TEAMS[new_level]
+            role = ctx.guild.get_role(role_id)
+            if not role or role.is_default() or role.managed:
+                return await ctx.send(f"Unable to find the **{name}** role. The ticket level hasn't changed.")
+
+            # Keep Staff and the requester in the conversation. Remove the departing
+            # team's ticket-specific access when stepping back down.
+            overwrites = channel.overwrites
+            if step < 0:
+                previous = ctx.guild.get_role(TEAMS[level][0])
+                if previous:
+                    overwrites.pop(previous, None)
+            overwrites[role] = discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, read_message_history=True, attach_files=True)
+            topic = f"fsrp:{owner}:{STAFF_ID}:{new_level}:{ctx.message.id}"
+            updated = await channel.edit(topic=topic, overwrites=overwrites,
+                                         reason=f"Ticket routed to {name} by {ctx.author.id}")
+        except discord.HTTPException:
+            logging.exception("Ticket routing failed in %s", ctx.channel.id)
+            return await ctx.send("Could not update this ticket. Check Manage Channels and Manage Roles.")
+        verb = "Escalated" if step > 0 else "De-escalated"
+        try:
+            await updated.send(f"**{verb} to {name}**  \u00b7  {role.mention}\n-# Requested by {ctx.author.mention}",
+                               allowed_mentions=ping_only(role), nonce=str(ctx.message.id))
+        except discord.HTTPException:
+            logging.exception("Ticket notification failed in %s", channel.id)
+            return await ctx.send(f"Ticket moved to **{name}**, but the notification failed.")
+        await check_ping(updated, role)
+
+
+@bot.command()
+@commands.guild_only()
+async def escalate(ctx):
+    await route_ticket(ctx, 1)
+
+
+@bot.command()
+@commands.guild_only()
+async def deescalate(ctx):
+    await route_ticket(ctx, -1)
 
 
 @bot.command()
@@ -321,10 +417,11 @@ class Request(discord.ui.Modal,title="Florida State Roleplay | Assistance"):
         ch = await g.create_text_channel(f"{self.team.split()[0].lower()}-ticket-{i.user.id}",category=cat,topic=topic+str(role.id),overwrites=perms)
         try:
             view = ticket_view(ch,i.user,role,name,result,self.concern.value,self.notes.value,banner)
-            await ch.send(**options,view=view)
+            await ch.send(**options, view=view, allowed_mentions=ping_only(role))
         except Exception:
             await ch.delete(reason="Ticket opening failed")
             raise
+        await check_ping(ch, role)
         await send(f"Your private ticket is ready in {ch.mention}.")
 
     async def on_error(self,i,error):
@@ -343,9 +440,10 @@ async def on_interaction(i):
         return await i.response.send_message("Please use the mailbox icon to open an Assistance ticket.", ephemeral=True)
     if action == "open":
         return await i.response.send_modal(Request(STAFF_ID,CATEGORY_ID,i.message))
-    if not (i.user.guild_permissions.administrator or i.user.get_role(int(rid))):
+    if not is_staff(i.user):
         return await i.response.send_message("Only staff can claim or close tickets.",ephemeral=True)
-    if i.channel.topic != f"fsrp:{target}:{rid}":
+    state = ticket_state(i.channel)
+    if not state or state[0] != target or rid != str(STAFF_ID):
         return await i.response.send_message("This ticket is no longer active.",ephemeral=True)
     if action == "claim":
         return await claim(i)
