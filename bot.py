@@ -684,14 +684,14 @@ GAME_RULES = (
 )
 
 
-def dashboard_heading(guild, title):
-    logos = {"fsrp", "florida", "floridastateroleplay", "fsrplogo", "floridalogo"}
-    icon = next((e for e in guild.emojis if e.name.lower().replace("_", "") in logos
-                 and e.is_usable()), None)
-    return "## " + (f"{icon}  " if icon else "") + title
+DASH_LOGO = "<a:palmbeach_build_white1ezgifcomwe:1585139585267007550>"
 
 
-def dashboard_view(guild):
+def dashboard_heading(title):
+    return f"## {DASH_LOGO}  {title}"
+
+
+def dashboard_view():
     ui = discord.ui
     menu = ui.Select(
         custom_id=DASH_MENU, placeholder="Rules, whitelisted group or notifications",
@@ -700,14 +700,14 @@ def dashboard_view(guild):
     )
     view = ui.LayoutView(timeout=None)
     view.add_item(ui.MediaGallery().add_item(media=art_url(DASHBOARD_TOP)))
-    view.add_item(ui.TextDisplay(dashboard_heading(guild, "Welcome to Florida State Roleplay")))
+    view.add_item(ui.TextDisplay(dashboard_heading("Welcome to Florida State Roleplay")))
     view.add_item(ui.TextDisplay("Read the **Discord Rules** before posting and the **In-Game Rules** before joining an ER:LC session. Choose a section below to view it privately."))
     view.add_item(ui.ActionRow(menu))
     view.add_item(footer())
     return view
 
 
-def dashboard_page(guild, key):
+def dashboard_page(key):
     ui = discord.ui
     card = ui.Container()
     art = [FOOTER]
@@ -725,7 +725,7 @@ def dashboard_page(guild, key):
         title = next(label for value, label, _ in DASH_OPTIONS if key == value)
         intro = "This option is temporarily unavailable."
         rules = ()
-    card.add_item(ui.TextDisplay(dashboard_heading(guild, title) + f"\n*{intro}*"))
+    card.add_item(ui.TextDisplay(dashboard_heading(title) + f"\n*{intro}*"))
     for n, (label, text) in enumerate(rules, 1):
         card.add_item(ui.Separator())
         card.add_item(ui.TextDisplay(f"\u0060{n:02d}\u0060  **__{label}__**\n{text}"))
@@ -739,7 +739,7 @@ async def select_dashboard(i):
     values = i.data.get("values", [])
     if len(values) != 1 or values[0] not in {key for key, _, _ in DASH_OPTIONS}:
         return await i.response.send_message("Please select a dashboard section.", ephemeral=True)
-    view, files = dashboard_page(i.guild, values[0])
+    view, files = dashboard_page(values[0])
     await i.response.send_message(view=view, files=files, ephemeral=True,
                                   allowed_mentions=discord.AllowedMentions.none())
     # Reset the selection without replacing the panel or its uploaded artwork.
@@ -762,7 +762,7 @@ def is_dashboard(message, bot_id):
 @commands.has_guild_permissions(administrator=True)
 async def dashboard(ctx):
     async with panel_lock:
-        view = dashboard_view(ctx.guild)
+        view = dashboard_view()
         if ctx.channel.permissions_for(ctx.me).read_message_history:
             async for msg in ctx.channel.history(limit=100):
                 if is_dashboard(msg, ctx.me.id):
@@ -961,6 +961,8 @@ async def on_interaction(i):
 @bot.event
 async def on_ready():
     logging.info("Discord connected as %s",bot.user)
+    logo = bot.get_emoji(1585139585267007550)
+    logging.info("Dashboard emoji available in bot cache: %s", bool(logo and logo.is_usable()))
     category = bot.get_channel(CATEGORY_ID)
     if category:
         dest = log_channel(category.guild)
