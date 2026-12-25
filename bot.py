@@ -1065,6 +1065,18 @@ async def check_dock_signals(guild):
     """Report capabilities only. Do not log member IDs, names, audit reasons or tokens."""
     if not dock_app(guild) or not guild.me.guild_permissions.view_audit_log:
         return
+    try:
+        dock = await guild.fetch_member(DOCK_APP_ID)
+        verified = guild.get_role(VERIFIED_ID)
+        unverified = guild.get_role(UNVERIFIED_ID)
+        logging.info("Dock access: Manage Roles=%s, Manage Nicknames=%s, above Verified=%s, above Unverified=%s",
+                     dock.guild_permissions.manage_roles, dock.guild_permissions.manage_nicknames,
+                     bool(verified and dock.top_role > verified), bool(unverified and dock.top_role > unverified))
+        logging.info("Dock role names match screenshot: verified=%s, unverified=%s",
+                     bool(verified and "verifiedmember" in re.sub("[^a-z]","",verified.name.lower())),
+                     bool(unverified and "unverified" in re.sub("[^a-z]","",unverified.name.lower())))
+    except discord.HTTPException as exc:
+        logging.warning("Dock permission check unavailable: %s", exc.status)
     nick = role = profile = panel = False
     try:
         async for entry in guild.audit_logs(user=discord.Object(id=DOCK_APP_ID), limit=100):
@@ -1092,6 +1104,20 @@ async def check_dock_signals(guild):
         logging.warning("Dock evidence check unavailable (%s)", exc.status)
 
 
+def dock_username(nickname):
+    """Extract the username only from a nickname attributed to Dock."""
+    if not nickname:
+        return None
+    value = nickname.strip()
+    # Dock template: {roblox.display} ({roblox.name})
+    suffix = re.fullmatch(r"[^()\r\n]+? *\(@?([A-Za-z0-9_]{3,20})\)", value)
+    if suffix:
+        return suffix[1]
+    # Also support {roblox.name} and department callsigns.
+    name = value.rsplit("|", 1)[-1].strip()
+    return name if re.fullmatch(r"[A-Za-z0-9_]{3,20}", name) else None
+
+
 async def linked_account(guild, user_id):
     # Dock manages the Verified role. Confirm its Discord evidence before syncing.
     # A role or a self-edited nickname alone is not ownership evidence.
@@ -1113,8 +1139,8 @@ async def linked_account(guild, user_id):
             continue
         if event.user_id != app_id or not expected:
             return None
-        name = expected.rsplit("|", 1)[-1].strip()
-        if not re.fullmatch(r"[A-Za-z0-9_]{3,20}", name):
+        name = dock_username(expected)
+        if not name:
             return None
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6)) as s:
             async with s.post("https://users.roblox.com/v1/usernames/users",
@@ -1337,6 +1363,17 @@ async def apply_verified(member, account):
     return f"You're verified in **{clean(guild.name)}** as **{clean(account['name'])}**."
 
 
+async def dock_status(guild, user_id):
+    member = await guild.fetch_member(user_id)
+    if not member.get_role(VERIFIED_ID):
+        return "**Waiting for Dock.** Dock hasn't applied the Verified Member role in this server. Complete the server's Dock verification and select **Check Status**."
+    if member.id == guild.owner_id:
+        return "**Verified role found.** Discord does not let bots change the server owner's nickname. Staff can help with verification."
+    if not member.nick:
+        return "**Verified role found.** Dock hasn't set a nickname. Ask staff to check Dock's Manage Nicknames permission and role order."
+    return "**Verified role found.** I couldn't confirm a Dock nickname update yet. Retry after Dock syncs your Roblox account."
+
+
 async def verification_notice(i, guild, text):
     try:
         await i.message.edit(view=link_panel(guild, i.user.id, text),
@@ -1374,7 +1411,7 @@ async def confirm_verification(i, key):
             return
         account = await linked_account(guild, i.user.id)
         if not account:
-            return await verification_notice(i, guild, "**Waiting for Dock.** If you completed the link, allow a moment for the server to sync. Your account has not been changed.")
+            return await verification_notice(i, guild, await dock_status(guild, i.user.id))
         if parts[1] == "retry":
             await send_confirmation(guild, i.user, account, i.message)
             if job:
