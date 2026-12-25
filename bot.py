@@ -684,7 +684,7 @@ GAME_RULES = (
 )
 
 
-DASH_LOGO = "<a:palmbeach_build_white1ezgifcomwe:1585139585267007550>"
+DASH_LOGO = "<:Palm_Beach_Logo:1585139865035481280>"
 
 
 def dashboard_heading(title):
@@ -698,12 +698,16 @@ def dashboard_view():
         options=[discord.SelectOption(label=label, value=key, description=desc)
                  for key, label, desc in DASH_OPTIONS],
     )
+    card = ui.Container(
+        ui.MediaGallery().add_item(media=art_url(DASHBOARD_TOP)),
+        ui.TextDisplay(dashboard_heading("Welcome to Florida State Roleplay")),
+        ui.Separator(),
+        ui.TextDisplay("Read the **Discord Rules** before posting and the **In-Game Rules** before joining an ER:LC session. Choose a section below to view it privately."),
+        ui.ActionRow(menu),
+        footer(),
+    )
     view = ui.LayoutView(timeout=None)
-    view.add_item(ui.MediaGallery().add_item(media=art_url(DASHBOARD_TOP)))
-    view.add_item(ui.TextDisplay(dashboard_heading("Welcome to Florida State Roleplay")))
-    view.add_item(ui.TextDisplay("Read the **Discord Rules** before posting and the **In-Game Rules** before joining an ER:LC session. Choose a section below to view it privately."))
-    view.add_item(ui.ActionRow(menu))
-    view.add_item(footer())
+    view.add_item(card)
     return view
 
 
@@ -751,10 +755,12 @@ async def select_dashboard(i):
 
 
 def is_dashboard(message, bot_id):
-    return message.author.id == bot_id and any(
-        child.get("custom_id") == DASH_MENU for row in message.components
-        for child in row.to_dict().get("components", [])
-    )
+    # Match both original top-level action rows and rows nested in a container.
+    def has_menu(component):
+        return component.get("custom_id") == DASH_MENU or any(
+            has_menu(child) for child in component.get("components", [])
+        )
+    return message.author.id == bot_id and any(has_menu(item.to_dict()) for item in message.components)
 
 
 @bot.command()
@@ -961,7 +967,7 @@ async def on_interaction(i):
 @bot.event
 async def on_ready():
     logging.info("Discord connected as %s",bot.user)
-    logo = bot.get_emoji(1585139585267007550)
+    logo = bot.get_emoji(1585139865035481280)
     logging.info("Dashboard emoji available in bot cache: %s", bool(logo and logo.is_usable()))
     category = bot.get_channel(CATEGORY_ID)
     if category:
