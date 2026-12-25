@@ -1061,6 +1061,37 @@ def dock_app(guild):
     return None
 
 
+async def check_dock_signals(guild):
+    """Report capabilities only. Do not log member IDs, names, audit reasons or tokens."""
+    if not dock_app(guild) or not guild.me.guild_permissions.view_audit_log:
+        return
+    nick = role = profile = panel = False
+    try:
+        async for entry in guild.audit_logs(user=discord.Object(id=DOCK_APP_ID), limit=100):
+            if entry.action == discord.AuditLogAction.member_update:
+                nick |= bool(getattr(entry.after, "nick", None))
+            if entry.action == discord.AuditLogAction.member_role_update:
+                role |= any(r.id == VERIFIED_ID for r in getattr(entry.after, "roles", []))
+            if entry.action in (discord.AuditLogAction.member_role_update, discord.AuditLogAction.member_update):
+                profile |= bool(re.search(r"roblox(?: user)? id\s*[:=#]\s*[0-9]+", entry.reason or "", re.I))
+        for room in guild.text_channels:
+            slug = re.sub(r"[^a-z]", "", room.name.lower())
+            if slug not in ("verify","verification","verificationlog","verificationlogs","docklogs","verifylogs"):
+                continue
+            p = room.permissions_for(guild.me)
+            if not p.read_message_history or not p.view_channel:
+                continue
+            async for msg in room.history(limit=50):
+                if msg.author.id != DOCK_APP_ID:
+                    continue
+                panel = True
+                profile |= bool(re.search(r"roblox\.com/users/[0-9]+", message_body(msg), re.I))
+        logging.info("Dock evidence in Discord: verified role grants=%s, nickname updates=%s, Roblox IDs=%s, Dock posts=%s",
+                     role, nick, profile, panel)
+    except discord.HTTPException as exc:
+        logging.warning("Dock evidence check unavailable (%s)", exc.status)
+
+
 async def linked_account(guild, user_id):
     # Dock manages the Verified role. Confirm its Discord evidence before syncing.
     # A role or a self-edited nickname alone is not ownership evidence.
@@ -1069,6 +1100,7 @@ async def linked_account(guild, user_id):
         return None
     member = await guild.fetch_member(user_id)
     if not member.get_role(VERIFIED_ID) or not member.nick:
+        logging.debug("Missing Dock sync: has role=%s, has nickname=%s", bool(member.get_role(VERIFIED_ID)), bool(member.nick))
         return None
     expected = member.nick
     async for event in guild.audit_logs(limit=100, action=discord.AuditLogAction.member_update):
@@ -1665,6 +1697,7 @@ async def on_ready():
         await refresh_verify_panel(category.guild)
         await refresh_notification_menu(category.guild)
         await refresh_ticket_buttons(category.guild)
+        await check_dock_signals(category.guild)
 
     if category and dest and dest.permissions_for(dest.guild.me).read_message_history:
         # Check the representation returned by Discord without downloading transcript contents.
