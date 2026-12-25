@@ -1,8 +1,10 @@
+import html
+import re
 import io
 import asyncio
 import logging
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 import aiohttp
 from aiohttp import web
 import discord
@@ -70,7 +72,7 @@ def profile(name, result):
     return discord.ui.TextDisplay(text)
 
 
-def ticket_view(ch, member, role, name, result, concern, notes, banner):
+def ticket_view(ch, member, role, name, result, title, answers, banner):
     ui = discord.ui
     number = str(ch.id)[-6:]
     opened = int(ch.created_at.timestamp())
@@ -81,19 +83,20 @@ def ticket_view(ch, member, role, name, result, concern, notes, banner):
         return ui.TextDisplay(f"**{label}**\n{fence}\n{value}\n{fence}")
     card = ui.Container(
         ui.MediaGallery().add_item(media=banner),
-        ui.TextDisplay(f"## Assistance \u00b7 #{number}\nThank you for reaching out. A staff member will review your request shortly."),
+        ui.TextDisplay(f"## {title} \u00b7 #{number}\nThank you for reaching out. A staff member will review your request shortly."),
         ui.Separator(),
         ui.TextDisplay(f"**Opened by**  {member.mention}  \u00b7  \u0060{member.id}\u0060\n**Opened**  <t:{opened}:R>\n**Staff**  {role.mention}"),
         ui.Separator(),
-        answer("Inquiry", concern),
     )
-    if notes.strip():
-        card.add_item(answer("Additional information", notes))
+    for label, value in answers:
+        if value.strip():
+            card.add_item(answer(label, value))
     card.add_item(ui.Separator())
     card.add_item(profile(name, result))
     card.add_item(ui.ActionRow(
         ui.Button(label="Claim",style=discord.ButtonStyle.success,custom_id="fsrp:claim:"+key),
         ui.Button(label="Close",style=discord.ButtonStyle.danger,custom_id="fsrp:close:"+key)))
+    card.add_item(footer())
     view = ui.LayoutView(timeout=None)
     view.add_item(card)
     return view
@@ -119,10 +122,230 @@ async def claim(i):
         await i.followup.send("You claimed this ticket.")
 
 
-def button(label, key, style):
-    view = discord.ui.View(timeout=None)
-    view.add_item(discord.ui.Button(label=label,custom_id=key,style=style))
+TRANSCRIPT_CHANNEL = 1537425707049685006
+TRANSCRIPT_TOP = "https://images-ext-1.discordapp.net/external/BiLyudXXvHyhLD6l65nYo6n8oYKocVmEHSR5gi86J50/https/config.monolithtech.cc/api/public/banners/2d7372a1ba9c99a7/3e479429fea548ff56d9aac204e008177cd7bf57d125c530441274ab4550a733.png?format=webp&quality=lossless"
+FOOTER = "https://images-ext-1.discordapp.net/external/z-kvM2WfqGjSBjl1HwwupSvsFGIG-0jJ-01Yy7WjdPk/https/config.monolithtech.cc/api/public/banners/c089d21450dc4174/cd8fd37f084040359570b5e1395911738046b1aaa6514b02eddceff248bf4c6e.png?format=webp&quality=lossless&width=2048&height=103"
+artwork = {}
+closing = set()
+
+
+async def load_artwork(label, url):
+    if url in artwork:
+        return
+    origin = "https://" + url.split("/https/", 1)[1].split("?")[0]
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+        for source in (url, origin):
+            try:
+                async with session.get(source) as r:
+                    if r.status == 200 and r.content_type in ("image/webp", "image/png", "image/jpeg"):
+                        data = await r.read()
+                        ext = r.content_type.split("/")[-1]
+                        if data and len(data) < 8_000_000:
+                            artwork[url] = (f"{label}.{ext}", data)
+                            logging.info("Loaded %s artwork (%d bytes)", label, len(data))
+                            return
+            except (aiohttp.ClientError, TimeoutError):
+                continue
+    logging.warning("Using remote URL for %s artwork", label)
+
+
+def art_url(source):
+    return "attachment://" + artwork[source][0] if source in artwork else source
+
+
+def art_files(*sources):
+    return [discord.File(io.BytesIO(artwork[s][1]), filename=artwork[s][0])
+            for s in sources if s in artwork]
+
+
+def footer():
+    return discord.ui.MediaGallery().add_item(media=art_url(FOOTER))
+
+
+def decorated_notice(text):
+    view = discord.ui.LayoutView(timeout=None)
+    view.add_item(discord.ui.Container(discord.ui.TextDisplay(text), footer()))
     return view
+
+
+def component_text(parts):
+    for part in parts:
+        if part.get("type") == 10:
+            yield part["content"]
+        yield from component_text(part.get("components", []))
+
+
+def message_body(message):
+    lines = [message.content] if message.content else []
+    lines.extend(component_text([item.to_dict() for item in message.components]))
+    for embed in message.embeds:
+        lines.extend(t for t in (embed.title, embed.description) if t)
+        lines.extend(f"{field.name}: {field.value}" for field in embed.fields)
+    lines.extend(f"Sticker: {s.name}" for s in message.stickers)
+    if message.reference and message.reference.message_id:
+        lines.insert(0, f"Reply to message {message.reference.message_id}")
+    return "\n".join(lines)
+
+
+def claimed_by(message):
+    if message.author.id != bot.user.id:
+        return None
+    for item in message.components:
+        parts = item.to_dict().get("components", [])
+        if len(parts) > 1:
+            match = re.search(r"\n\*\*Claimed by\*\*\s+<@!?(\d+)>", parts[1].get("content", ""))
+            if match:
+                return match.group(1)
+    return None
+
+
+def stamp(dt):
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def html_message(msg):
+    body = html.escape(message_body(msg))
+    author = html.escape(f"{msg.author.display_name} (@{msg.author.name})")
+    files = []
+    for a in msg.attachments:
+        if msg.author.id == bot.user.id and a.filename.startswith(("florida-assistance.", "ticket-footer.")):
+            continue
+        label = html.escape(a.filename)
+        if a.url.startswith("https://"):
+            label = f'<a rel="noreferrer" href="{html.escape(a.url, quote=True)}">{label}</a>'
+        files.append(f"<div>Attachment: {label} ({a.size:,} bytes)</div>")
+    edited = f" · edited {stamp(msg.edited_at)}" if msg.edited_at else ""
+    return (f'<article id="m{msg.id}"><b>{author}</b> <small>{msg.author.id} · '
+            f'{stamp(msg.created_at)}{edited}</small><p>{body}</p>{"".join(files)}</article>')
+
+
+def html_log(channel, title, info, entries):
+    rows = "".join(f"<dt>{html.escape(k)}</dt><dd>{html.escape(str(v))}</dd>" for k, v in info)
+    return ("""<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>""" + html.escape(title) + """</title><style>
+body{background:#101114;color:#eee;font:15px/1.55 system-ui;margin:0 auto;padding:4vw;max-width:850px;overflow-wrap:anywhere}
+header{background:linear-gradient(130deg,#423025,#201c1b);padding:24px;border-radius:16px;border:1px solid #584534}
+h1{font-size:1.6rem;margin:6px 0 14px}small,dt,footer{color:#bfbcc0;font-size:13px}b,a{color:#f0c498}
+dl{display:grid;grid-template-columns:100px 1fr;gap:6px}dd{margin:0}p,dd{white-space:pre-wrap}
+article{padding:18px 4px;border-bottom:1px solid #343539}p{margin:6px 0}footer{padding:20px 0}
+</style><header><small>FLORIDA STATE ROLEPLAY &nbsp; / &nbsp; TRANSCRIPT</small><h1>"""
+            + html.escape(title) + "</h1><div>#" + html.escape(channel.name) + f" · {channel.id}</div><dl>"
+            + rows + "</dl></header><main>" + "".join(entries)
+            + "</main><footer>Discord attachment links may expire. Message times are in UTC.</footer></html>").encode("utf-8")
+
+
+def transcript_view(title, owner, claimed, closer, opened, closed, count, reason, filename):
+    ui = discord.ui
+    claim_label = f"<@{claimed}>" if claimed else "Not claimed"
+    summary = (f"**Opened by**  <@{owner}>\n**Claimed by**  {claim_label}\n**Closed by**  <@{closer}>\n"
+               f"**Opened**  <t:{int(opened.timestamp())}:F>\n**Closed**  <t:{int(closed.timestamp())}:F>\n"
+               f"**Messages**  {count:,}")
+    card = ui.Container(
+        ui.MediaGallery().add_item(media=art_url(TRANSCRIPT_TOP)),
+        ui.TextDisplay(f"## {title}"),
+        ui.TextDisplay(summary),
+        ui.Separator(),
+        ui.TextDisplay(f"**Reason**  {clean(reason)}\n-# Download the transcript and open it in a browser."),
+        ui.File("attachment://" + filename),
+        footer(),
+    )
+    view = ui.LayoutView(timeout=None)
+    view.add_item(card)
+    return view
+
+
+def log_channel(guild):
+    channel = guild.get_channel(TRANSCRIPT_CHANNEL)
+    if not isinstance(channel, discord.TextChannel):
+        return None
+    perms = channel.permissions_for(guild.me)
+    if not (perms.view_channel and perms.send_messages and perms.attach_files and perms.embed_links):
+        return None
+    return channel
+
+
+async def save_ticket(i, channel, state, destination, reason):
+    owner, level, _ = state
+    number = str(channel.id)[-6:]
+    kind = channel.name.split("-ticket-")[0]
+    title = f"Ticket #{number} \u00b7 {FORMS[kind][0] if kind in FORMS else 'Assistance'}"
+    if level:
+        title += f" / {TEAMS[level][1]}"
+    entries, claimed = [], None
+    last_id = None
+    async for msg in channel.history(limit=None, oldest_first=True):
+        claimed = claimed or claimed_by(msg)
+        entries.append(html_message(msg))
+        last_id = msg.id
+    if not entries:
+        raise RuntimeError("Empty ticket history")
+    now = discord.utils.utcnow()
+    def identity(uid):
+        member = i.guild.get_member(int(uid))
+        return f"{member} ({uid})" if member else str(uid)
+    info = [("Opened by", identity(owner)), ("Claimed by", identity(claimed) if claimed else "Not claimed"),
+            ("Closed by", f"{i.user} ({i.user.id})"), ("Opened", stamp(channel.created_at)),
+            ("Closed", stamp(now)), ("Messages", len(entries)), ("Reason", reason)]
+    data = html_log(channel, title, info, entries)
+    if len(data) > destination.guild.filesize_limit:
+        raise ValueError("Transcript exceeds Discord upload limit")
+    filename = f"ticket-{number}.html"
+    view = transcript_view(title, owner, claimed, i.user.id, channel.created_at, now, len(entries), reason, filename)
+    files = art_files(TRANSCRIPT_TOP, FOOTER)
+    files.append(discord.File(io.BytesIO(data), filename=filename))
+    receipt = await destination.send(view=view, files=files, allowed_mentions=discord.AllowedMentions.none(),
+                                     nonce=str(i.id))
+    if not any(a.filename == filename and a.size == len(data) for a in receipt.attachments):
+        raise RuntimeError("Discord did not confirm the HTML attachment")
+    return last_id
+
+
+class CloseTicket(discord.ui.Modal, title="Save Transcript & Delete Ticket"):
+    reason = discord.ui.TextInput(label="Reason for closing", placeholder="Describe how the request was resolved.",
+                                  style=discord.TextStyle.paragraph, max_length=500, required=False)
+
+    def __init__(self, channel_id, owner):
+        super().__init__(timeout=300)
+        self.channel_id, self.owner = channel_id, owner
+
+    async def on_submit(self, i):
+        if i.channel_id != self.channel_id or not is_staff(i.user):
+            return await i.response.send_message("Only staff can close this ticket.", ephemeral=True)
+        if i.channel_id in closing:
+            return await i.response.send_message("This ticket is already being archived.", ephemeral=True)
+        closing.add(i.channel_id)
+        try:
+            await i.response.defer(ephemeral=True, thinking=True)
+            await self.finish(i)
+        finally:
+            closing.discard(i.channel_id)
+
+    async def finish(self, i):
+        reply = i.followup.send
+        destination = log_channel(i.guild)
+        if not destination or destination.id == i.channel_id:
+            return await reply("Ticket kept open. Check the transcript channel and my View Channel, Send Messages, Attach Files and Embed Links permissions.")
+        try:
+            channel = await i.guild.fetch_channel(i.channel_id)
+            state = ticket_state(channel)
+            if not state or state[0] != self.owner or channel.category_id != CATEGORY_ID:
+                return await reply("This ticket is no longer active.")
+            perms = channel.permissions_for(i.guild.me)
+            if not perms.read_message_history or not perms.manage_channels:
+                return await reply("Ticket kept open. I need Read Message History and Manage Channels.")
+            last = await save_ticket(i, channel, state, destination, self.reason.value.strip() or "No reason provided")
+        except Exception:
+            logging.exception("Transcript not confirmed for %s", i.channel_id)
+            return await reply("I couldn't confirm the transcript upload. The ticket is still open. Check the log channel before retrying.")
+        try:
+            async for msg in channel.history(after=discord.Object(id=last), limit=1):
+                return await reply("A new message arrived during archiving. The ticket is still open. Close again to include it.")
+            await channel.delete(reason=f"Transcript saved. Closed by {i.user.id}")
+        except discord.HTTPException:
+            return await reply("Transcript saved, but deletion failed. Check Manage Channels.")
+
 
 @bot.event
 async def on_message(message):
@@ -177,6 +400,8 @@ async def route_ticket(ctx, step):
         return await ctx.send("Only staff can change a ticket's support level.", delete_after=8)
     if not isinstance(ctx.channel, discord.TextChannel) or ctx.channel.category_id != CATEGORY_ID:
         return await ctx.send("Use this command inside an active Assistance ticket.", delete_after=8)
+    if ctx.channel.id in closing:
+        return await ctx.send("This ticket is being archived.", delete_after=5)
     async with route_lock:
         try:
             channel = await ctx.guild.fetch_channel(ctx.channel.id)
@@ -211,8 +436,8 @@ async def route_ticket(ctx, step):
             return await ctx.send("Could not update this ticket. Check Manage Channels and Manage Roles.")
         verb = "Escalated" if step > 0 else "De-escalated"
         try:
-            await updated.send(f"**{verb} to {name}**  \u00b7  {role.mention}\n-# Requested by {ctx.author.mention}",
-                               allowed_mentions=ping_only(role), nonce=str(ctx.message.id))
+            await updated.send(view=decorated_notice(f"**{verb} to {name}**  \u00b7  {role.mention}\n-# Requested by {ctx.author.mention}"),
+                               files=art_files(FOOTER), allowed_mentions=ping_only(role), nonce=str(ctx.message.id))
         except discord.HTTPException:
             logging.exception("Ticket notification failed in %s", channel.id)
             return await ctx.send(f"Ticket moved to **{name}**, but the notification failed.")
@@ -255,7 +480,7 @@ def is_assistance_panel(message, bot_id):
     card = message.components[0].to_dict()
     items = card.get("components", [])
     return (card["type"] == 17
-            and any(item.get("content", "").startswith("**How can we assist you?**") for item in items)
+            and any(item.get("content", "").startswith(("**How can we assist you?**", f"## {MAILBOX}  Support & Assistance")) for item in items)
             and any(item.get("accessory", {}).get("custom_id") == f"fsrp:open:{STAFF_ID}:{CATEGORY_ID}"
                     for item in items))
 
@@ -272,15 +497,18 @@ async def publish_panel(ctx):
 
     image = await get_banner(ctx.channel)
     view = assistance_view() if image else assistance_view(BANNER_URL)
-    def banner_file():
-        return discord.File(io.BytesIO(image), filename=BANNER_NAME)
+    def panel_files():
+        files = art_files(FOOTER)
+        if image:
+            files.append(discord.File(io.BytesIO(image), filename=BANNER_NAME))
+        return files
 
     # Keep the pinned panel if present, otherwise refresh the newest one.
     panels.sort(key=lambda msg: msg.pinned, reverse=True)
     while panels:
         current = panels.pop(0)
         try:
-            await current.edit(view=view, attachments=[banner_file()] if image else [])
+            await current.edit(view=view, attachments=panel_files())
         except discord.NotFound:
             continue
         for duplicate in panels:
@@ -294,8 +522,7 @@ async def publish_panel(ctx):
         return
 
     # discord.py enforces nonce uniqueness across overlapping bot instances.
-    options = {"file": banner_file()} if image else {}
-    await ctx.send(view=view, nonce=str(ctx.message.id), **options)
+    await ctx.send(view=view, nonce=str(ctx.message.id), files=panel_files())
 
 
 BANNER_URL = "https://media.discordapp.net/attachments/1584354612591337492/1585384209906667641/Assistance.png?ex=6b2ec91a&is=6b2d779a&hm=8dc95f88a97b4edb9de713647ff61193efbb6ef8970470d825f989bae7c19618&format=webp&quality=lossless"
@@ -336,23 +563,57 @@ async def get_banner(channel=None):
     return None
 
 
+MAILBOX = "<:whitemailbox:1585424067714883594>"
+FORMS = {
+    "question": ("Question", [
+        ("What is your question?", 512, True),
+        ("Is there anything else we should know?", 400, False),
+    ]),
+    "report": ("Report", [
+        ("Who are you reporting?", 100, True),
+        ("What happened?", 512, True),
+        ("When and where did this happen?", 180, True),
+        ("Do you have a link to evidence?", 350, False),
+    ]),
+    "appeal": ("Appeal", [
+        ("What action are you appealing?", 180, True),
+        ("When was it issued? Case ID if known", 150, True),
+        ("Why should staff reconsider the decision?", 512, True),
+        ("Any supporting information or evidence?", 350, False),
+    ]),
+    "purchase": ("Claim Purchase", [
+        ("What did you purchase?", 160, True),
+        ("When and where did you buy it?", 180, True),
+        ("Order ID or receipt reference, if available", 150, False),
+        ("What item or perk are you missing?", 400, True),
+    ]),
+}
+
+
 def assistance_view(url="attachment://" + BANNER_NAME):
     ui = discord.ui
-    def row(title, body, emoji, action):
-        control = ui.Button(style=discord.ButtonStyle.secondary, emoji=emoji,
-                            custom_id=f"fsrp:{action}:{STAFF_ID}:{CATEGORY_ID}")
-        return ui.Section(f"**{title}**\n{body}", accessory=control)
-
+    control = ui.Button(label="Open", style=discord.ButtonStyle.secondary, emoji=MAILBOX,
+                        custom_id=f"fsrp:open:{STAFF_ID}:{CATEGORY_ID}")
     card = ui.Container(
         ui.MediaGallery().add_item(media=url),
+        ui.TextDisplay(f"## {MAILBOX}  Support & Assistance"),
         ui.Separator(),
-        ui.TextDisplay("**How can we assist you?**\nHave a question or need help with a server issue? Open a private ticket with the Florida State Roleplay staff team."),
-        row("Assistance", "Select the mailbox icon and enter your Roblox username and a brief description of your concern.", "<:whitemailbox:1585424067714883594>", "open"),
-        ui.TextDisplay("-# Closing a ticket permanently deletes the channel and its messages.")
+        ui.Section("**Need help?**\nAsk a question, submit a report, appeal a decision, or claim a purchase.",
+                   accessory=control),
+        footer(),
     )
     view = ui.LayoutView(timeout=None)
     view.add_item(card)
     return view
+
+
+def category_menu(owner):
+    view = discord.ui.View(timeout=180)
+    for kind, (label, _) in FORMS.items():
+        view.add_item(discord.ui.Button(label=label, style=discord.ButtonStyle.secondary,
+                                        custom_id=f"fsrp:form:{kind}:{owner}"))
+    return view
+
 
 @ticketpanel.error
 async def panel_error(ctx,error):
@@ -363,16 +624,22 @@ async def panel_error(ctx,error):
     logging.error("Panel failure: %s",error)
     await ctx.send("Could not post the panel. Check my channel and attachment permissions.")
 
-class Request(discord.ui.Modal,title="Florida State Roleplay | Assistance"):
-    username = discord.ui.TextInput(label="What's your Roblox username?",max_length=20,min_length=3)
-    concern = discord.ui.TextInput(label="What is your concern?",style=discord.TextStyle.paragraph,max_length=512)
-    notes = discord.ui.TextInput(label="Is there anything else we need to know?",required=False,
-                                 style=discord.TextStyle.paragraph,max_length=512)
-
-    def __init__(self,staff,category,panel):
-        self.team = "Assistance"
-        super().__init__(title=self.team)
-        self.staff,self.category,self.panel = staff,category,panel
+class Request(discord.ui.Modal):
+    def __init__(self, staff, category, panel, kind="question"):
+        title, questions = FORMS[kind]
+        super().__init__(title=title, timeout=600)
+        self.staff, self.category, self.panel = staff, category, panel
+        self.kind = kind
+        self.username = discord.ui.TextInput(label="What's your Roblox username?", max_length=20, min_length=3)
+        self.add_item(self.username)
+        self.answers = []
+        for label, limit, required in questions:
+            field = discord.ui.TextInput(
+                label=label, max_length=limit, required=required,
+                placeholder="Do not include card or bank details." if label.startswith("Order ID") else None,
+                style=discord.TextStyle.paragraph if limit >= 300 else discord.TextStyle.short)
+            self.add_item(field)
+            self.answers.append((label, field))
 
     async def on_submit(self,i):
         await i.response.defer(ephemeral=True,thinking=True)
@@ -396,8 +663,8 @@ class Request(discord.ui.Modal,title="Florida State Roleplay | Assistance"):
             if (ch.topic or "").startswith(topic):
                 return await send(f"You already have a ticket in {ch.mention}.")
         name = self.username.value.strip().lstrip("@")
-        if not name or not self.concern.value.strip():
-            return await send("Enter your username and concern. Please try again.")
+        if not name or any(field.required and not field.value.strip() for _, field in self.answers):
+            return await send("Complete all required answers. Please try again.")
         try:
             result = await lookup(name)
             if result is None:
@@ -405,19 +672,19 @@ class Request(discord.ui.Modal,title="Florida State Roleplay | Assistance"):
         except (aiohttp.ClientError,TimeoutError,ValueError,KeyError):
             result = None
         image = await get_banner(self.panel.channel)
-        options = {}
+        files = art_files(FOOTER)
         banner = BANNER_URL
         if image:
-            options["file"] = discord.File(io.BytesIO(image),filename=BANNER_NAME)
+            files.append(discord.File(io.BytesIO(image),filename=BANNER_NAME))
             banner = "attachment://" + BANNER_NAME
         access = discord.PermissionOverwrite(view_channel=True,send_messages=True,read_message_history=True,attach_files=True)
         perms = {g.default_role:discord.PermissionOverwrite(view_channel=False),role:access,i.user:access,
                  g.me:discord.PermissionOverwrite(view_channel=True,send_messages=True,read_message_history=True,
                      attach_files=True,embed_links=True,manage_channels=True,manage_roles=True)}
-        ch = await g.create_text_channel(f"{self.team.split()[0].lower()}-ticket-{i.user.id}",category=cat,topic=topic+str(role.id),overwrites=perms)
+        ch = await g.create_text_channel(f"{self.kind}-ticket-{i.user.id}",category=cat,topic=topic+str(role.id),overwrites=perms)
         try:
-            view = ticket_view(ch,i.user,role,name,result,self.concern.value,self.notes.value,banner)
-            await ch.send(**options, view=view, allowed_mentions=ping_only(role))
+            view = ticket_view(ch,i.user,role,name,result,self.title,[(label, field.value) for label, field in self.answers],banner)
+            await ch.send(files=files, view=view, allowed_mentions=ping_only(role))
         except Exception:
             await ch.delete(reason="Ticket opening failed")
             raise
@@ -439,31 +706,37 @@ async def on_interaction(i):
     if action == "high":
         return await i.response.send_message("Please use the mailbox icon to open an Assistance ticket.", ephemeral=True)
     if action == "open":
-        return await i.response.send_modal(Request(STAFF_ID,CATEGORY_ID,i.message))
+        return await i.response.send_message(
+            "\U0001f44b What can I help you with today?\n-# Staff save a transcript when the ticket closes.",
+            ephemeral=True, view=category_menu(i.user.id))
+    if action == "form" and rid in FORMS and target == str(i.user.id):
+        return await i.response.send_modal(Request(STAFF_ID, CATEGORY_ID, i.message, rid))
     if not is_staff(i.user):
         return await i.response.send_message("Only staff can claim or close tickets.",ephemeral=True)
     state = ticket_state(i.channel)
     if not state or state[0] != target or rid != str(STAFF_ID):
         return await i.response.send_message("This ticket is no longer active.",ephemeral=True)
+    if i.channel_id in closing:
+        return await i.response.send_message("This ticket is being archived.", ephemeral=True)
     if action == "claim":
         return await claim(i)
-    if action == "close":
-        return await i.response.send_message("Permanently delete this ticket and all its messages? This cannot be undone.",ephemeral=True,
-            view=button("Close & Delete",f"fsrp:confirm:{rid}:{target}",discord.ButtonStyle.danger))
-    if action != "confirm" or not isinstance(i.channel, discord.TextChannel):
-        return
-    await i.response.defer()
-    try:
-        await i.channel.delete(reason=f"Assistance ticket closed by staff member {i.user.id}")
-    except discord.NotFound:
-        return
-    except discord.HTTPException:
-        await i.followup.send("Ticket deletion failed. Check my Manage Channels permission and try again.", ephemeral=True)
+    if action in ("close", "confirm") and isinstance(i.channel, discord.TextChannel):
+        return await i.response.send_modal(CloseTicket(i.channel_id, target))
+
 
 @bot.event
 async def on_ready():
     logging.info("Discord connected as %s",bot.user)
-    await get_banner()
+    category = bot.get_channel(CATEGORY_ID)
+    if category:
+        dest = log_channel(category.guild)
+        logging.info("Transcript destination ready: %s", bool(dest))
+        if dest:
+            logging.info("Transcript visible to everyone: %s", dest.permissions_for(dest.guild.default_role).view_channel)
+        else:
+            logging.warning("Transcript channel cached: %s", bool(bot.get_channel(TRANSCRIPT_CHANNEL)))
+    await asyncio.gather(get_banner(), load_artwork("ticket-footer", FOOTER),
+                         load_artwork("transcript-banner", TRANSCRIPT_TOP))
 
 async def health(request):
     return web.Response(text="ready" if bot.is_ready() else "starting",status=200 if bot.is_ready() else 503)
