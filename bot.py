@@ -165,10 +165,8 @@ def assistance_view(url="attachment://" + BANNER_NAME):
     card = ui.Container(
         ui.MediaGallery().add_item(media=url),
         ui.Separator(),
-        ui.TextDisplay("**How can we assist you?**\nChoose a support option below. The button beside each option opens a private ticket form."),
-        row("General Support", "Server questions, technical issues, and help getting started.", "\U0001f4d6", "open"),
-        ui.Separator(),
-        row("High Rank Support", "Staff concerns and requests that need a higher rank.", "\U0001f6e1\ufe0f", "high"),
+        ui.TextDisplay("**How can we assist you?**\nHave a question or need help with a server issue? Open a private ticket with the Florida State Roleplay staff team."),
+        row("Assistance", "Select the book icon and enter your Roblox username and a brief description of your concern.", "\U0001f4d6", "open"),
         ui.TextDisplay("-# Staff can review closed tickets for moderation and support quality.")
     )
     view = ui.LayoutView(timeout=None)
@@ -190,8 +188,8 @@ class Request(discord.ui.Modal,title="Florida State Roleplay | Assistance"):
     notes = discord.ui.TextInput(label="Is there anything else we need to know?",required=False,
                                  style=discord.TextStyle.paragraph,max_length=512)
 
-    def __init__(self,staff,category,panel,high=False):
-        self.team = "High Rank Support" if high else "General Support"
+    def __init__(self,staff,category,panel):
+        self.team = "Assistance"
         super().__init__(title=self.team)
         self.staff,self.category,self.panel = staff,category,panel
 
@@ -253,8 +251,10 @@ async def on_interaction(i):
     if not key.startswith("fsrp:"):
         return
     _,action,rid,target = key.split(":")
-    if action in ("open", "high"):
-        return await i.response.send_modal(Request(STAFF_ID,CATEGORY_ID,i.message,action == "high"))
+    if action == "high":
+        return await i.response.send_message("Please use the book icon to open an Assistance ticket.", ephemeral=True)
+    if action == "open":
+        return await i.response.send_modal(Request(STAFF_ID,CATEGORY_ID,i.message))
     if not (i.user.guild_permissions.administrator or i.user.get_role(int(rid))):
         return await i.response.send_message("Only staff can close tickets.",ephemeral=True)
     if i.channel.topic != f"fsrp:{target}:{rid}":
