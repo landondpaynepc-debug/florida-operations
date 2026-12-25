@@ -1061,6 +1061,33 @@ def dock_app(guild):
     return None
 
 
+async def check_monolith(guild):
+    # Check bot identities and public verification buttons without logging any links.
+    room = verification_channel(guild)
+    apps = [r.tags.bot_id for r in guild.roles if r.is_bot_managed() and "monolith" in r.name.lower()]
+    logging.info("Monolith integrations: %s", apps)
+    if not room or not room.permissions_for(guild.me).read_message_history:
+        return
+    async for msg in room.history(limit=100):
+        if not msg.author.bot:
+            continue
+        view = discord.ui.LayoutView.from_message(msg, timeout=None)
+        buttons = [b for b in view.walk_children() if isinstance(b, discord.ui.Button)]
+        if any("verif" in (b.label or "").lower() for b in buttons):
+            logging.info("Verification source app=%s name=%s panel=%s verification controls=%s",
+                        msg.author.id, msg.author.name, msg.id,
+                        [(b.label, bool(b.url)) for b in buttons if "verif" in (b.label or "").lower()])
+    if guild.me.guild_permissions.view_audit_log:
+        for app in apps:
+            nick = role = False
+            async for entry in guild.audit_logs(user=discord.Object(id=app), limit=100):
+                if entry.action == discord.AuditLogAction.member_update:
+                    nick |= bool(getattr(entry.after, "nick", None))
+                if entry.action == discord.AuditLogAction.member_role_update:
+                    role |= any(r.id == VERIFIED_ID for r in getattr(entry.after, "roles", []))
+            logging.info("Monolith app %s: nickname changes=%s, verified grants=%s", app, nick, role)
+
+
 async def check_dock_signals(guild):
     """Report capabilities only. Do not log member IDs, names, audit reasons or tokens."""
     if not dock_app(guild) or not guild.me.guild_permissions.view_audit_log:
@@ -1714,7 +1741,6 @@ async def on_ready():
             logging.info("Verification role %s available: %s, manageable: %s", rid, bool(role), bool(role and role.is_assignable() and g.me.guild_permissions.manage_roles))
         room = g.get_channel(WELCOME_CHANNEL)
         logging.info("Welcome channel writable: %s, verification channel: %s, join events: %s, nicknames: %s", bool(room and room.permissions_for(g.me).send_messages), bool(verification_channel(g)), bot.intents.members, g.me.guild_permissions.manage_nicknames)
-        logging.info("Dock bot integration: %s, audit access: %s, key present: %s", dock_app(g), g.me.guild_permissions.view_audit_log, bool(os.getenv("DOCK_API")))
         match_icons(category.guild)
         dest = log_channel(category.guild)
         logging.info("Transcript destination ready: %s", bool(dest))
@@ -1734,7 +1760,7 @@ async def on_ready():
         await refresh_verify_panel(category.guild)
         await refresh_notification_menu(category.guild)
         await refresh_ticket_buttons(category.guild)
-        await check_dock_signals(category.guild)
+        await check_monolith(category.guild)
 
     if category and dest and dest.permissions_for(dest.guild.me).read_message_history:
         # Check the representation returned by Discord without downloading transcript contents.
