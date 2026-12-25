@@ -10,7 +10,11 @@ from datetime import datetime, timezone
 import aiohttp
 from aiohttp import web
 import discord
-from discord.ext import commands
+from discord.ext import commands, tasks
+from types import SimpleNamespace
+import network_bans
+import server_setup
+from server_setup import bind, cfg
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -78,7 +82,7 @@ def ticket_view(ch, member, role, name, result, title, answers, banner):
         value = value.strip().replace("\u0060", "\u02cb")
         return ui.TextDisplay(f"**{label}**\n{fence}\n{value}\n{fence}")
     card = ui.Container(
-        ui.MediaGallery().add_item(media=banner),
+        gallery(banner),
         ui.TextDisplay(f"## {title} \u00b7 #{number}\nThank you for reaching out. A staff member will review your request shortly."),
         ui.Separator(),
         ui.TextDisplay(f"**Opened by**  {member.mention}  \u00b7  \u0060{member.id}\u0060\n**Opened**  <t:{opened}:R>\n**Staff**  {role.mention}"),
@@ -91,8 +95,8 @@ def ticket_view(ch, member, role, name, result, title, answers, banner):
     card.add_item(profile(name, result))
     card.add_item(ui.TextDisplay("-# When this ticket closes, staff save a transcript and the bot sends you a copy by DM."))
     card.add_item(ui.ActionRow(
-        ui.Button(label="Claim",emoji=icons.get("claim"),style=discord.ButtonStyle.secondary,custom_id="fsrp:claim:"+key),
-        ui.Button(label="Close",emoji=icons.get("close"),style=discord.ButtonStyle.secondary,custom_id="fsrp:close:"+key)))
+        ui.Button(label="Claim",emoji=cfg().icons.get("claim"),style=discord.ButtonStyle.secondary,custom_id="fsrp:claim:"+key),
+        ui.Button(label="Close",emoji=cfg().icons.get("close"),style=discord.ButtonStyle.secondary,custom_id="fsrp:close:"+key)))
     card.add_item(footer())
     view = ui.LayoutView(timeout=None)
     view.add_item(card)
@@ -158,6 +162,8 @@ async def load_artwork(label, url):
 
 
 def art_url(source):
+    if not source or (source.startswith("guild:") and source not in artwork):
+        return None
     return "attachment://" + artwork[source][0] if source in artwork else source
 
 
@@ -166,8 +172,15 @@ def art_files(*sources):
             for s in sources if s in artwork]
 
 
+def gallery(url):
+    if url:
+        return discord.ui.MediaGallery().add_item(media=url)
+    return discord.ui.Separator(visible=False)
+
+
+
 def footer():
-    return discord.ui.MediaGallery().add_item(media=art_url(FOOTER))
+    return gallery(art_url(cfg().footer))
 
 
 def decorated_notice(text):
@@ -238,7 +251,7 @@ header{background:linear-gradient(130deg,#423025,#201c1b);padding:24px;border-ra
 h1{font-size:1.6rem;margin:6px 0 14px}small,dt,footer{color:#bfbcc0;font-size:13px}b,a{color:#f0c498}
 dl{display:grid;grid-template-columns:100px 1fr;gap:6px}dd{margin:0}p,dd{white-space:pre-wrap}
 article{padding:18px 4px;border-bottom:1px solid #343539}p{margin:6px 0}footer{padding:20px 0}
-</style><header><small>FLORIDA STATE ROLEPLAY &nbsp; / &nbsp; TRANSCRIPT</small><h1>"""
+</style><header><small>""" + html.escape(cfg().brand) + """ &nbsp; / &nbsp; TRANSCRIPT</small><h1>"""
             + html.escape(title) + "</h1><div>#" + html.escape(channel.name) + f" · {channel.id}</div><dl>"
             + rows + "</dl></header><main>" + "".join(entries)
             + "</main><footer>Discord attachment links may expire. Message times are in UTC.</footer></html>").encode("utf-8")
@@ -251,7 +264,7 @@ def transcript_view(title, owner, claimed, closer, opened, closed, count, reason
                f"**Opened**  <t:{int(opened.timestamp())}:F>\n**Closed**  <t:{int(closed.timestamp())}:F>\n"
                f"**Messages**  {count:,}")
     card = ui.Container(
-        ui.MediaGallery().add_item(media=art_url(TRANSCRIPT_TOP)),
+        gallery(art_url(cfg().transcript)),
         ui.TextDisplay(f"## {title}"),
         ui.TextDisplay(summary),
         ui.Separator(),
@@ -265,8 +278,10 @@ def transcript_view(title, owner, claimed, closer, opened, closed, count, reason
 
 
 def log_channel(guild):
-    channel = guild.get_channel(TRANSCRIPT_CHANNEL)
+    channel = guild.get_channel(cfg().transcript_channel)
     if not isinstance(channel, discord.TextChannel):
+        return None
+    if cfg().data.get("transcript_channel") and channel.permissions_for(guild.default_role).view_channel:
         return None
     perms = channel.permissions_for(guild.me)
     if not (perms.view_channel and perms.send_messages and perms.attach_files and perms.embed_links):
@@ -301,7 +316,7 @@ async def deliver_copy(i, owner, destination, receipt, filename, data, view):
     # Never use the moderator's interaction user or the Roblox input as the recipient.
     try:
         user = bot.get_user(int(owner)) or await bot.fetch_user(int(owner))
-        files = art_files(TRANSCRIPT_TOP, FOOTER)
+        files = art_files(cfg().transcript, cfg().footer)
         files.append(discord.File(io.BytesIO(data), filename=filename))
         sent = await user.send(view=view, files=files, nonce=f"dm-{i.id}",
                                allowed_mentions=discord.AllowedMentions.none())
@@ -325,10 +340,10 @@ async def deliver_copy(i, owner, destination, receipt, filename, data, view):
 async def save_ticket(i, channel, state, destination, reason):
     owner, level, _ = state
     number = str(channel.id)[-6:]
-    kind = next((key for key, slug in CHANNEL_NAMES.items() if channel.name.startswith(slug + "-")), channel.name.split("-ticket-")[0])
-    title = f"Ticket #{number} \u00b7 {FORMS[kind][0] if kind in FORMS else 'Assistance'}"
+    kind = next((key for key, slug in cfg().slugs.items() if channel.name.startswith(slug + "-")), channel.name.split("-ticket-")[0])
+    title = f"Ticket #{number} \u00b7 {cfg().forms[kind][0] if kind in cfg().forms else 'Assistance'}"
     if level:
-        title += f" / {TEAMS[level][1]}"
+        title += f" / {cfg().teams[level][1]}"
     entries, claimed = [], None
     last_id = None
     async for msg in channel.history(limit=None, oldest_first=True):
@@ -349,7 +364,7 @@ async def save_ticket(i, channel, state, destination, reason):
         raise ValueError("Transcript exceeds Discord upload limit")
     filename = f"ticket-{number}.html"
     view = transcript_view(title, owner, claimed, i.user.id, channel.created_at, now, len(entries), reason, filename)
-    files = art_files(TRANSCRIPT_TOP, FOOTER)
+    files = art_files(cfg().transcript, cfg().footer)
     files.append(discord.File(io.BytesIO(data), filename=filename))
     receipt = await destination.send(view=view, files=files, allowed_mentions=discord.AllowedMentions.none(),
                                      nonce=str(i.id))
@@ -369,6 +384,7 @@ class CloseTicket(discord.ui.Modal, title="Save Transcript & Delete Ticket"):
         self.channel_id, self.owner = channel_id, owner
 
     async def on_submit(self, i):
+        bind(i.guild)
         if i.channel_id != self.channel_id or not is_staff(i.user):
             return await i.response.send_message("Only staff can close this ticket.", ephemeral=True)
         if i.channel_id in closing:
@@ -392,7 +408,7 @@ class CloseTicket(discord.ui.Modal, title="Save Transcript & Delete Ticket"):
         try:
             channel = await i.guild.fetch_channel(i.channel_id)
             state = ticket_state(channel)
-            if not state or state[0] != self.owner or channel.category_id != CATEGORY_ID:
+            if not state or state[0] != self.owner or channel.category_id != cfg().category:
                 return await reply("This ticket is no longer active.")
             perms = channel.permissions_for(i.guild.me)
             if not perms.read_message_history or not perms.manage_channels:
@@ -412,6 +428,7 @@ class CloseTicket(discord.ui.Modal, title="Save Transcript & Delete Ticket"):
 
 @bot.event
 async def on_message(message):
+    bind(message.guild)
     if (message.guild and not bot.intents.members and message.type == discord.MessageType.new_member
             and isinstance(message.author, discord.Member)):
         return await welcome_member(message.author)
@@ -420,6 +437,7 @@ async def on_message(message):
     ctx = await bot.get_context(message)
     if not ctx.valid:
         return
+    await server_setup.load(message.guild)
     try:
         await message.delete()
     except discord.NotFound:
@@ -445,7 +463,7 @@ async def check_ping(channel, role):
 
 
 def is_staff(member):
-    return member.guild_permissions.administrator or any(member.get_role(rid) for rid, _ in TEAMS)
+    return member.guild_permissions.administrator or any(member.get_role(rid) for rid, _ in cfg().teams)
 
 
 @bot.command()
@@ -463,7 +481,7 @@ def ticket_state(channel):
     # Original tickets have only the first three fields and start at Staff.
     parts = (getattr(channel, "topic", None) or "").split(":")
     if (len(parts) not in (3, 5) or parts[0] != "fsrp" or not parts[1].isdigit()
-            or parts[2] != str(STAFF_ID)):
+            or parts[2] != str(cfg().staff)):
         return None
     if len(parts) == 3:
         return parts[1], 0, 0
@@ -475,7 +493,7 @@ def ticket_state(channel):
 async def route_ticket(ctx, step):
     if not is_staff(ctx.author):
         return await ctx.send("Only staff can change a ticket's support level.", delete_after=8)
-    if not isinstance(ctx.channel, discord.TextChannel) or ctx.channel.category_id != CATEGORY_ID:
+    if not isinstance(ctx.channel, discord.TextChannel) or ctx.channel.category_id != cfg().category:
         return await ctx.send("Use this command inside an active Assistance ticket.", delete_after=8)
     if ctx.channel.id in closing:
         return await ctx.send("This ticket is being archived.", delete_after=5)
@@ -483,15 +501,17 @@ async def route_ticket(ctx, step):
         try:
             channel = await ctx.guild.fetch_channel(ctx.channel.id)
             state = ticket_state(channel)
-            if not state or channel.category_id != CATEGORY_ID:
+            if not state or channel.category_id != cfg().category:
                 return await ctx.send("This channel is not an active Assistance ticket.", delete_after=8)
             owner, level, last_command = state
             if ctx.message.id <= last_command:
                 return
             new_level = level + step
-            if not 0 <= new_level < len(TEAMS):
-                return await ctx.send(f"This ticket is already at the **{TEAMS[level][1]}** level.", delete_after=8)
-            role_id, name = TEAMS[new_level]
+            if not 0 <= new_level < len(cfg().teams):
+                return await ctx.send(f"This ticket is already at the **{cfg().teams[level][1]}** level.", delete_after=8)
+            if not cfg().teams[new_level][0]:
+                return await ctx.send("That escalation role hasn't been set in !setup.", delete_after=8)
+            role_id, name = cfg().teams[new_level]
             role = ctx.guild.get_role(role_id)
             if not role or role.is_default() or role.managed:
                 return await ctx.send(f"Unable to find the **{name}** role. The ticket level hasn't changed.")
@@ -500,12 +520,12 @@ async def route_ticket(ctx, step):
             # team's ticket-specific access when stepping back down.
             overwrites = channel.overwrites
             if step < 0:
-                previous = ctx.guild.get_role(TEAMS[level][0])
+                previous = ctx.guild.get_role(cfg().teams[level][0])
                 if previous:
                     overwrites.pop(previous, None)
             overwrites[role] = discord.PermissionOverwrite(
                 view_channel=True, send_messages=True, read_message_history=True, attach_files=True)
-            topic = f"fsrp:{owner}:{STAFF_ID}:{new_level}:{ctx.message.id}"
+            topic = f"fsrp:{owner}:{cfg().staff}:{new_level}:{ctx.message.id}"
             updated = await channel.edit(topic=topic, overwrites=overwrites,
                                          reason=f"Ticket routed to {name} by {ctx.author.id}")
         except discord.HTTPException:
@@ -514,7 +534,7 @@ async def route_ticket(ctx, step):
         verb = "Escalated" if step > 0 else "De-escalated"
         try:
             await updated.send(view=decorated_notice(f"**{verb} to {name}**  \u00b7  {role.mention}\n-# Requested by {ctx.author.mention}"),
-                               files=art_files(FOOTER), allowed_mentions=ping_only(role), nonce=str(ctx.message.id))
+                               files=art_files(cfg().footer), allowed_mentions=ping_only(role), nonce=str(ctx.message.id))
         except discord.HTTPException:
             logging.exception("Ticket notification failed in %s", channel.id)
             return await ctx.send(f"Ticket moved to **{name}**, but the notification failed.")
@@ -537,10 +557,12 @@ async def deescalate(ctx):
 @commands.guild_only()
 @commands.has_guild_permissions(administrator=True)
 async def ticketpanel(ctx):
-    staff = ctx.guild.get_role(STAFF_ID)
-    category = ctx.guild.get_channel(CATEGORY_ID)
+    if not cfg().staff or not cfg().category or not cfg().transcript_channel:
+        return await ctx.send("Run !setup and complete Ticket routing first.", delete_after=10)
+    staff = ctx.guild.get_role(cfg().staff)
+    category = ctx.guild.get_channel(cfg().category)
     if not isinstance(category, discord.CategoryChannel):
-        return await ctx.send(f"I cannot find ticket category {CATEGORY_ID}. Check the category ID and my access.")
+        return await ctx.send(f"I cannot find ticket category {cfg().category}. Check the category ID and my access.")
     if not staff or staff.is_default() or staff.managed:
         return await ctx.send("Choose a dedicated staff role.")
     async with panel_lock:
@@ -557,8 +579,7 @@ def is_assistance_panel(message, bot_id):
     card = message.components[0].to_dict()
     items = card.get("components", [])
     return (card["type"] == 17
-            and any(item.get("content", "").startswith(("**How can we assist you?**", f"## {MAILBOX}  Support & Assistance")) for item in items)
-            and any(item.get("accessory", {}).get("custom_id") in OPEN_IDS
+            and any(item.get("accessory", {}).get("custom_id", "").startswith(("flmenu:open:", "fsrp:open:"))
                     for item in items))
 
 
@@ -572,10 +593,10 @@ async def publish_panel(ctx):
         except discord.Forbidden:
             logging.warning("Cannot read panel history in %s", ctx.channel.id)
 
-    image = await get_banner(ctx.channel)
-    view = assistance_view() if image else assistance_view(BANNER_URL)
+    image = await get_banner(ctx.channel) if cfg().assistance == BANNER_URL else None
+    view = assistance_view() if image else assistance_view(art_url(cfg().assistance))
     def panel_files():
-        files = art_files(FOOTER)
+        files = art_files(cfg().assistance, cfg().footer)
         if image:
             files.append(discord.File(io.BytesIO(image), filename=BANNER_NAME))
         return files
@@ -694,21 +715,21 @@ DASH_LOGO = "<:Palm_Beach_Logo:1585139865035481280>"
 
 
 def dashboard_heading(title):
-    return f"## {DASH_LOGO}  {title}"
+    return f"## {cfg().logo}  {title}"
 
 
 def dashboard_view():
     ui = discord.ui
     menu = ui.Select(
-        custom_id=DASH_MENU, placeholder="Rules, whitelisted group or notifications",
-        options=[discord.SelectOption(label=label, value=key, description=desc, emoji=icons.get(key))
-                 for key, label, desc in DASH_OPTIONS],
+        custom_id=DASH_MENU, placeholder="Choose a dashboard section",
+        options=[discord.SelectOption(label=label, value=key, description=desc, emoji=cfg().icons.get(key))
+                 for key, label, desc in cfg().options],
     )
     card = ui.Container(
-        ui.MediaGallery().add_item(media=art_url(DASHBOARD_TOP)),
-        ui.TextDisplay(dashboard_heading("Welcome to Florida State Roleplay")),
+        gallery(art_url(cfg().dashboard)),
+        ui.TextDisplay(dashboard_heading(f"Welcome to {cfg().brand}")),
         ui.Separator(),
-        ui.TextDisplay("Review the **Discord Rules** and **In-Game Rules**, check your eligibility for the **Whitelisted Group**, or choose your pings under **Notifications**."),
+        ui.TextDisplay(cfg().dashboard_text),
         ui.ActionRow(menu),
         footer(),
     )
@@ -720,10 +741,10 @@ def dashboard_view():
 def dashboard_page(key):
     ui = discord.ui
     card = ui.Container()
-    art = [FOOTER]
+    art = [cfg().footer]
     if key == "discord":
-        art.insert(0, REGULATIONS_TOP)
-        card.add_item(ui.MediaGallery().add_item(media=art_url(REGULATIONS_TOP)))
+        art.insert(0, cfg().rules)
+        card.add_item(gallery(art_url(cfg().rules)))
         title = "Discord Regulations"
         intro = "These rules apply to all Florida State Roleplay communications. Violations may result in moderation. Rules may change at any time."
         rules = DISCORD_RULES
@@ -733,8 +754,9 @@ def dashboard_page(key):
         rules = GAME_RULES
     else:
         raise ValueError("Unknown rules page")
-    card.add_item(ui.TextDisplay(dashboard_heading(title) + f"\n*{intro}*"))
+    card.add_item(ui.TextDisplay(dashboard_heading(title) + "\n*" + intro.replace("Florida State Roleplay", cfg().brand) + "*"))
     for n, (label, text) in enumerate(rules, 1):
+        text = text.replace("Florida State Roleplay", cfg().brand)
         card.add_item(ui.Separator())
         card.add_item(ui.TextDisplay(f"\u0060{n:02d}\u0060  **__{label}__**\n{text}"))
     card.add_item(footer())
@@ -770,13 +792,13 @@ icons = {}
 
 def match_icons(guild):
     usable = {emoji.name.casefold(): emoji for emoji in guild.emojis if emoji.is_usable()}
-    icons.clear()
+    cfg().icons.clear()
     for key, aliases in ICON_NAMES.items():
         for alias in aliases:
             if alias.casefold() in usable:
-                icons[key] = usable[alias.casefold()]
+                cfg().icons[key] = usable[alias.casefold()]
                 break
-    logging.info("Notification icons: %s", [icons[k].name if k in icons else "fallback" for k in PING_ICONS])
+    logging.info("Notification icons: %s", [cfg().icons[k].name if k in cfg().icons else "fallback" for k in PING_ICONS])
 
 
 async def load_discord_artwork(label, url, attachment_id):
@@ -820,7 +842,7 @@ changing_notifications = set()
 
 
 def can_assign_ping(role):
-    if not role or role.id not in PING_ROLES or not role.is_assignable():
+    if not role or role.id not in cfg().pings or not role.is_assignable():
         return False
     p = role.permissions
     return (role.guild.me.guild_permissions.manage_roles
@@ -833,15 +855,15 @@ def notification_page(member, selected=None, notice=None):
     if selected is None:
         selected = {r.id for r in member.roles}
     card = ui.Container(
-        ui.MediaGallery().add_item(media=art_url(NOTIFICATIONS_TOP)),
+        gallery(art_url(cfg().notifications)),
         ui.TextDisplay(dashboard_heading("Notifications")),
         ui.TextDisplay("Select a role to receive its pings. A checkmark shows which roles you have. Select one again to remove it."),
         ui.Separator(),
     )
     unavailable = False
-    for start in range(0, len(PING_ROLES), 3):
+    for start in range(0, len(cfg().pings), 3):
         row = ui.ActionRow()
-        for index, rid in enumerate(PING_ROLES[start:start+3], start+1):
+        for index, rid in enumerate(cfg().pings[start:start+3], start+1):
             role = member.guild.get_role(rid)
             enabled = rid in selected
             action = "remove" if enabled else "add"
@@ -850,7 +872,7 @@ def notification_page(member, selected=None, notice=None):
             label = role.name if role else f"Unavailable role {index}"
             row.add_item(ui.Button(
                 label=(("\u2713 " if enabled else "") + label)[:80], disabled=not available,
-                emoji=icons.get(PING_ICONS[index-1]) or icons.get("notifications") or DASH_LOGO,
+                emoji=cfg().icons.get(PING_ICONS[index-1]) or cfg().icons.get("notifications") or cfg().logo,
                 style=discord.ButtonStyle.secondary,
                 custom_id=f"{PING_PREFIX}{member.id}:{rid}:{action}",
             ))
@@ -862,13 +884,13 @@ def notification_page(member, selected=None, notice=None):
     card.add_item(footer())
     view = ui.LayoutView(timeout=None)
     view.add_item(card)
-    return view, art_files(NOTIFICATIONS_TOP, FOOTER)
+    return view, art_files(cfg().notifications, cfg().footer)
 
 
 async def change_notification(i, key):
     parts = key.removeprefix(PING_PREFIX).split(":")
     if (len(parts) != 3 or parts[0] != str(i.user.id)
-            or parts[1] not in {str(r) for r in PING_ROLES} or parts[2] not in ("add", "remove")):
+            or parts[1] not in {str(r) for r in cfg().pings} or parts[2] not in ("add", "remove")):
         return await i.response.send_message("Open Notifications from your dashboard.", ephemeral=True)
     rid = int(parts[1])
     role = i.guild.get_role(rid)
@@ -922,24 +944,26 @@ async def refresh_notification_menu(guild):
                 view = discord.ui.LayoutView.from_message(message, timeout=None)
                 menu = next((item for item in view.walk_children()
                              if getattr(item, "custom_id", None) in DASH_MENU_IDS), None)
-                wanted = [(key, label, desc, getattr(icons.get(key), "id", None))
-                          for key, label, desc in DASH_OPTIONS]
+                wanted = [(key, label, desc, getattr(cfg().icons.get(key), "id", None))
+                          for key, label, desc in cfg().options]
                 if menu and (menu.custom_id != DASH_MENU or
                              [(o.value, o.label, o.description, getattr(o.emoji, "id", None))
                               for o in menu.options] != wanted):
-                    await message.edit(view=dashboard_view(), attachments=art_files(DASHBOARD_TOP, FOOTER))
+                    await message.edit(view=dashboard_view(), attachments=art_files(cfg().dashboard, cfg().footer))
                     logging.info("Refreshed existing dashboard menu")
                 current = await channel.fetch_message(message.id)
                 check = discord.ui.LayoutView.from_message(current, timeout=None)
                 options = [(o.value, o.label, o.description)
                            for item in check.walk_children() if getattr(item, "custom_id", None) == DASH_MENU
                            for o in item.options]
-                logging.info("Live versioned dashboard matches all options: %s", tuple(options) == DASH_OPTIONS)
+                logging.info("Live versioned dashboard matches all options: %s", tuple(options) == cfg().options)
         except discord.HTTPException as exc:
             logging.warning("Dashboard refresh unavailable: %s", exc.status)
 
 
 def eligible_roles(member):
+    if not cfg().florida:
+        return []
     return [role for role in member.roles if role.id in WHITELIST_ROLES]
 
 
@@ -947,8 +971,8 @@ def whitelist_view(member, account, notice="", accepted=False, retry=False):
     ui = discord.ui
     roles = eligible_roles(member)
     available = [role.mention for role in member.guild.roles if role.id in WHITELIST_ROLES]
-    yes = icons.get("qualified") or "✅"
-    no = icons.get("ineligible") or "❌"
+    yes = cfg().icons.get("qualified") or "✅"
+    no = cfg().icons.get("ineligible") or "❌"
     status = (f"{yes}  **Qualified** · {roles[-1].mention}" if roles
               else f"{no}  **Not qualified** · You need one of the roles above.")
     if account:
@@ -960,7 +984,7 @@ def whitelist_view(member, account, notice="", accepted=False, retry=False):
         status += ("\n**Roblox lookup delayed** · Select **Check Status** to try again." if retry
                    else f"\n{no}  **Link unconfirmed** · Verify with Monolith, then reopen this menu.")
 
-    row = ui.ActionRow(ui.Button(label="Join Group", emoji=icons.get("group"), url=WHITELIST_URL))
+    row = ui.ActionRow(ui.Button(label="Join Group", emoji=cfg().icons.get("group"), url=WHITELIST_URL))
     steps = ("1. Select **Join Group** and request to join with your linked Roblox account.\n"
              "2. Return here and select **Accept Me**.\n"
              "-# You need a pending request before you can be accepted.")
@@ -969,16 +993,16 @@ def whitelist_view(member, account, notice="", accepted=False, retry=False):
                  "2. Open an Assistance ticket for staff review.\n"
                  "-# Automatic approval is currently offline.")
     enabled = bool(os.getenv("ROBLOX_API_KEY") and roles and uid and not accepted)
-    row.add_item(ui.Button(label="Accepted" if accepted else "Accept Me", emoji=icons.get("qualified"),
+    row.add_item(ui.Button(label="Accepted" if accepted else "Accept Me", emoji=cfg().icons.get("qualified"),
                            style=discord.ButtonStyle.secondary, disabled=not enabled,
                            custom_id=f"{WHITELIST_ACCEPT}{member.id}:{uid}:{WHITELIST_GROUP}"))
     if retry:
         row.add_item(ui.Button(label="Check Status", style=discord.ButtonStyle.secondary,
                                custom_id=f"{WHITELIST_ACCEPT}{member.id}:retry"))
     card = ui.Container(
-        ui.MediaGallery().add_item(media=art_url(WHITELIST_TOP)),
+        gallery(art_url(cfg().whitelist)),
         ui.TextDisplay(dashboard_heading("Whitelisted Roblox Group")),
-        ui.TextDisplay(f"{icons.get('group') or ''} **Who qualifies**\n"
+        ui.TextDisplay(f"{cfg().icons.get('group') or ''} **Who qualifies**\n"
                        "-# You need one of these server roles\n" + (" · ".join(available) or "Staff are setting up eligible roles.")),
         ui.Separator(),
         ui.TextDisplay("**Your status**\n" + status + (f"\n{notice}" if notice else "")),
@@ -988,7 +1012,7 @@ def whitelist_view(member, account, notice="", accepted=False, retry=False):
     )
     view = ui.LayoutView(timeout=None)
     view.add_item(card)
-    return view, art_files(WHITELIST_TOP, FOOTER)
+    return view, art_files(cfg().whitelist, cfg().footer)
 
 
 async def check_whitelist_access():
@@ -1032,6 +1056,8 @@ async def approve_pending(member, uid):
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=7)) as session:
         async with session.get(cloud + path, headers=headers, allow_redirects=False,
                                params={"filter": f"user == 'users/{uid}'"}) as response:
+            if response.status == 404:
+                return "No pending request found. If you haven't joined yet, request access on Roblox first.", False
             if response.status != 200:
                 logging.warning("Roblox whitelist lookup HTTP %s", response.status)
                 return "Roblox couldn't check your request. Try again later or contact staff.", False
@@ -1042,7 +1068,7 @@ async def approve_pending(member, uid):
         if not request:
             return "No pending request found. If you're not already a member, request to join on Roblox first.", False
         current = await member.guild.fetch_member(member.id)
-        if (not eligible_roles(current) or not current.get_role(VERIFIED_ID)
+        if (not eligible_roles(current) or not current.get_role(cfg().verified)
                 or current.nick != member.nick):
             return "Your roles or linked profile changed. Reopen Whitelisted Group.", False
         async with session.post(cloud + request + ":accept", headers=headers, json={},
@@ -1056,6 +1082,8 @@ async def approve_pending(member, uid):
 
 
 async def whitelist_action(i, key=None):
+    if not cfg().florida:
+        return await i.response.send_message("Whitelisting is not enabled for this server.", ephemeral=True)
     if key and (not i.message.flags.ephemeral or not key.startswith(f"{WHITELIST_ACCEPT}{i.user.id}:")):
         return await i.response.send_message("Open Whitelisted Group from your dashboard.", ephemeral=True)
     if i.user.id in accepting:
@@ -1097,7 +1125,7 @@ async def whitelist_action(i, key=None):
 
 async def select_dashboard(i):
     values = i.data.get("values", [])
-    if len(values) != 1 or values[0] not in {key for key, _, _ in DASH_OPTIONS}:
+    if len(values) != 1 or values[0] not in {key for key, _, _ in cfg().options}:
         return await i.response.send_message("Reopen the dashboard menu and select an option.", ephemeral=True)
     if values[0] == "group":
         await whitelist_action(i)
@@ -1109,7 +1137,7 @@ async def select_dashboard(i):
     # Reset the selection without replacing the panel or its uploaded artwork.
     try:
         if i.data.get("custom_id") != DASH_MENU:
-            return await i.message.edit(view=dashboard_view(), attachments=art_files(DASHBOARD_TOP, FOOTER))
+            return await i.message.edit(view=dashboard_view(), attachments=art_files(cfg().dashboard, cfg().footer))
         reset = discord.ui.LayoutView.from_message(i.message, timeout=None)
         await i.message.edit(view=reset)
     except discord.HTTPException as exc:
@@ -1135,11 +1163,11 @@ async def dashboard(ctx):
             async for msg in ctx.channel.history(limit=100):
                 if is_dashboard(msg, ctx.me.id):
                     try:
-                        await msg.edit(view=view, attachments=art_files(DASHBOARD_TOP, FOOTER))
+                        await msg.edit(view=view, attachments=art_files(cfg().dashboard, cfg().footer))
                         return
                     except discord.NotFound:
                         continue
-        await ctx.send(view=view, files=art_files(DASHBOARD_TOP, FOOTER), nonce=str(ctx.message.id))
+        await ctx.send(view=view, files=art_files(cfg().dashboard, cfg().footer), nonce=str(ctx.message.id))
 
 
 @dashboard.error
@@ -1183,18 +1211,18 @@ CHANNEL_NAMES = {"question": "question", "report": "report", "appeal": "appeal",
 
 def ticket_name(kind, username, user_id):
     slug = re.sub(r"[^a-z0-9_-]+", "-", username.lower()).strip("-")
-    return f"{CHANNEL_NAMES[kind]}-{slug or user_id}"
+    return f"{cfg().slugs[kind]}-{slug or user_id}"
 
 
 def assistance_view(url="attachment://" + BANNER_NAME):
     ui = discord.ui
-    control = ui.Button(label="Open", style=discord.ButtonStyle.secondary, emoji=MAILBOX,
-                        custom_id=OPEN_IDS[0])
+    control = ui.Button(label=cfg().button, style=discord.ButtonStyle.secondary, emoji=cfg().mailbox,
+                        custom_id=f"flmenu:open:{cfg().staff}:{cfg().category}")
     card = ui.Container(
-        ui.MediaGallery().add_item(media=url),
-        ui.TextDisplay(f"## {MAILBOX}  Support & Assistance"),
+        gallery(url),
+        ui.TextDisplay(f"## {cfg().mailbox}  {cfg().title}"),
         ui.Separator(),
-        ui.Section("**Need help?**\nAsk a question, submit a report, appeal a decision, or claim a purchase.",
+        ui.Section("**Need help?**\n" + cfg().description,
                    accessory=control),
         footer(),
     )
@@ -1205,8 +1233,8 @@ def assistance_view(url="attachment://" + BANNER_NAME):
 
 def category_menu(owner):
     view = discord.ui.View(timeout=180)
-    for kind, (label, _) in FORMS.items():
-        view.add_item(discord.ui.Button(label=label, style=discord.ButtonStyle.secondary, emoji=icons.get(kind), row=1 if kind == "purchase" else 0,
+    for kind, (label, _) in cfg().forms.items():
+        view.add_item(discord.ui.Button(label=label, style=discord.ButtonStyle.secondary, emoji=cfg().icons.get(kind), row=1 if kind == "purchase" else 0,
                                         custom_id=f"flmenu:form:{kind}:{owner}"))
     return view
 
@@ -1252,12 +1280,13 @@ async def monolith_panel_url(guild):
     room = verification_channel(guild)
     if not room or not monolith_app(guild):
         raise LinkUnavailable()
-    try:
-        message = await room.fetch_message(MONOLITH_PANEL_ID)
-        if is_monolith_panel(message):
-            return message.jump_url
-    except discord.NotFound:
-        pass
+    if cfg().florida:
+        try:
+            message = await room.fetch_message(MONOLITH_PANEL_ID)
+            if is_monolith_panel(message):
+                return message.jump_url
+        except discord.NotFound:
+            pass
     # The server may have reposted Monolith's panel.
     async for message in room.history(limit=100):
         if is_monolith_panel(message):
@@ -1282,7 +1311,7 @@ async def check_monolith(guild):
                     nick = True
                     supported |= bool(monolith_username(value))
             if event.action == discord.AuditLogAction.member_role_update:
-                grants |= any(r.id == VERIFIED_ID for r in getattr(event.after, "roles", []))
+                grants |= any(r.id == cfg().verified for r in getattr(event.after, "roles", []))
         logging.info("Monolith history: verified grants=%s, nickname updates=%s, format recognized=%s",
                      grants, nick, supported)
     except discord.HTTPException as exc:
@@ -1310,8 +1339,8 @@ async def linked_account(guild, user_id):
     if not app_id or not guild.me.guild_permissions.view_audit_log:
         return None
     member = await guild.fetch_member(user_id)
-    if not member.get_role(VERIFIED_ID) or not member.nick:
-        logging.debug("Missing Monolith sync: has role=%s, has nickname=%s", bool(member.get_role(VERIFIED_ID)), bool(member.nick))
+    if not member.get_role(cfg().verified) or not member.nick:
+        logging.debug("Missing Monolith sync: has role=%s, has nickname=%s", bool(member.get_role(cfg().verified)), bool(member.nick))
         return None
     expected = member.nick
     async for event in guild.audit_logs(limit=100, action=discord.AuditLogAction.member_update):
@@ -1346,7 +1375,7 @@ def link_panel(guild, owner, url, status=None):
     ui = discord.ui
     view = ui.LayoutView(timeout=None)
     view.add_item(ui.Container(
-        ui.MediaGallery().add_item(media=art_url(VERIFY_BANNER)),
+        gallery(art_url(cfg().verification)),
         ui.TextDisplay(dashboard_heading("Verify with Monolith")),
         ui.TextDisplay(
             f"**{clean(guild.name)}**\nOpen the official Monolith post below and select **Verify with Monolith** there to get your personal Roblox verification link. "
@@ -1363,7 +1392,7 @@ def link_panel(guild, owner, url, status=None):
 
 async def send_link_instructions(guild, member):
     url = await monolith_panel_url(guild)
-    dm = await member.send(view=link_panel(guild, member.id, url), files=art_files(VERIFY_BANNER, FOOTER),
+    dm = await member.send(view=link_panel(guild, member.id, url), files=art_files(cfg().verification, cfg().footer),
                            allowed_mentions=discord.AllowedMentions.none())
     logging.info("Sent Monolith verification card with official panel link")
     return dm
@@ -1371,7 +1400,7 @@ async def send_link_instructions(guild, member):
 
 async def send_confirmation(guild, member, account, original):
     await member.send(view=confirmation_view(guild, member.id, account),
-                      files=art_files(VERIFY_BANNER, FOOTER), nonce=f"verify{original.id}"[-25:],
+                      files=art_files(cfg().verification, cfg().footer), nonce=f"verify{original.id}"[-25:],
                       allowed_mentions=discord.AllowedMentions.none())
     # The new DM is the actionable one. Retire the old check button.
     done = discord.ui.LayoutView(timeout=None)
@@ -1460,7 +1489,7 @@ def verify_panel():
     ui = discord.ui
     view = ui.LayoutView(timeout=None)
     view.add_item(ui.Container(
-        ui.MediaGallery().add_item(media=art_url(VERIFY_BANNER)),
+        gallery(art_url(cfg().verification)),
         ui.TextDisplay(dashboard_heading("Verify with Monolith")),
         ui.TextDisplay("Select **Verify with Monolith** for instructions in your DMs. Complete verification on the official Monolith panel, then confirm your Roblox profile here to sync your server nickname."),
         ui.ActionRow(
@@ -1473,7 +1502,7 @@ def verify_panel():
 @commands.guild_only()
 @commands.has_guild_permissions(administrator=True)
 async def verify(ctx):
-    if not ctx.guild.get_role(VERIFIED_ID) or not ctx.guild.get_role(UNVERIFIED_ID):
+    if not ctx.guild.get_role(cfg().verified) or not ctx.guild.get_role(cfg().unverified):
         return await ctx.send("Check the Verified and Unverified roles for this server.", delete_after=10)
     async with panel_lock:
         view = verify_panel()
@@ -1483,9 +1512,9 @@ async def verify(ctx):
                     continue
                 layout = discord.ui.LayoutView.from_message(msg, timeout=None)
                 if any(getattr(x, "custom_id", None) in VERIFY_START_IDS for x in layout.walk_children()):
-                    await msg.edit(view=view, attachments=art_files(VERIFY_BANNER, FOOTER))
+                    await msg.edit(view=view, attachments=art_files(cfg().verification, cfg().footer))
                     return
-        await ctx.send(view=view, files=art_files(VERIFY_BANNER, FOOTER), nonce=str(ctx.message.id))
+        await ctx.send(view=view, files=art_files(cfg().verification, cfg().footer), nonce=str(ctx.message.id))
 
 
 @verify.error
@@ -1502,7 +1531,7 @@ def confirmation_view(guild, owner, account):
     key = f"{guild.id}:{owner}:{account['id']}"
     linked = f"[{clean(account['displayName'])} (@{clean(account['name'])})](https://www.roblox.com/users/{account['id']}/profile)"
     view.add_item(ui.Container(
-        ui.MediaGallery().add_item(media=art_url(VERIFY_BANNER)),
+        gallery(art_url(cfg().verification)),
         ui.TextDisplay(dashboard_heading("Confirm your Roblox account")),
         ui.TextDisplay(f"**{clean(guild.name)}**\n{linked} \u00b7 {account['id']}\n\nConfirm only if this is your account. Your server nickname will become **{clean(account['name'])}**. We will never ask for your password or login codes."),
         ui.ActionRow(
@@ -1514,8 +1543,8 @@ def confirmation_view(guild, owner, account):
 
 
 async def begin_verification(i):
-    if not i.guild or not i.guild.get_role(VERIFIED_ID):
-        return await i.response.send_message("Use this panel in Florida State Roleplay.", ephemeral=True)
+    if not i.guild or not i.guild.get_role(cfg().verified):
+        return await i.response.send_message("Ask an administrator to set the verification roles in !setup.", ephemeral=True)
     if i.user.id in verifying:
         return await i.response.send_message("Your verification request is already in progress.", ephemeral=True)
     verifying.add(i.user.id)
@@ -1538,13 +1567,13 @@ async def begin_verification(i):
 
 async def apply_verified(member, account):
     guild = member.guild
-    verified, unverified = guild.get_role(VERIFIED_ID), guild.get_role(UNVERIFIED_ID)
+    verified, unverified = guild.get_role(cfg().verified), guild.get_role(cfg().unverified)
     if not (verified and unverified and guild.me.guild_permissions.manage_roles
             and verified.is_assignable() and unverified.is_assignable()):
         return "Staff need to check Manage Roles and the bot's role position. Please try again once that is fixed."
-    if not member.get_role(VERIFIED_ID):
+    if not member.get_role(cfg().verified):
         return "The Verified role is no longer present. Please complete Monolith verification again."
-    if member.get_role(UNVERIFIED_ID):
+    if member.get_role(cfg().unverified):
         await member.remove_roles(unverified, reason="Confirmed Monolith account in DM")
     if member.nick != account["name"]:
         try:
@@ -1556,7 +1585,7 @@ async def apply_verified(member, account):
 
 async def monolith_status(guild, user_id):
     member = await guild.fetch_member(user_id)
-    if not member.get_role(VERIFIED_ID):
+    if not member.get_role(cfg().verified):
         return "**Waiting for Monolith.** Monolith hasn't applied the Verified Member role in this server. Complete the server's Monolith verification and select **Check Status**."
     if member.id == guild.owner_id:
         return "**Verified role found.** Discord does not let bots change the server owner's nickname. Staff can help with verification."
@@ -1569,7 +1598,7 @@ async def verification_notice(i, guild, text):
     try:
         url = await monolith_panel_url(guild)
         await i.message.edit(view=link_panel(guild, i.user.id, url, text),
-                             attachments=art_files(VERIFY_BANNER, FOOTER),
+                             attachments=art_files(cfg().verification, cfg().footer),
                              allowed_mentions=discord.AllowedMentions.none())
     except LinkUnavailable:
         await i.user.send("The official Monolith panel is unavailable. Ask staff to restore it in the verification channel.")
@@ -1583,6 +1612,9 @@ async def confirm_verification(i, key):
             or not parts[2].isdigit() or parts[1] not in ("confirm", "cancel", "retry")):
         return await i.response.send_message("Please start verification again in the server.", ephemeral=True)
     guild = bot.get_guild(int(parts[2]))
+    if isinstance(guild, discord.Guild):
+        await server_setup.load(guild)
+    bind(guild)
     # A legacy link card can be refreshed at any age. It never authorizes an account.
     migration = parts[0] == "flverify" and parts[1] == "retry"
     expired = (discord.utils.utcnow() - i.message.created_at).total_seconds() > VERIFY_WINDOW
@@ -1617,7 +1649,7 @@ async def confirm_verification(i, key):
                 await i.message.edit(view=retired, attachments=[])
                 return
             current = await i.message.edit(view=link_panel(guild, i.user.id, url),
-                                           attachments=art_files(VERIFY_BANNER, FOOTER))
+                                           attachments=art_files(cfg().verification, cfg().footer))
             start_monolith_watch(guild, i.user, current)
             logging.info("Upgraded legacy verification DM to Monolith")
             return
@@ -1631,7 +1663,7 @@ async def confirm_verification(i, key):
             return
         if str(account["id"]) != parts[4]:
             return await i.message.edit(view=confirmation_view(guild, i.user.id, account),
-                                        attachments=art_files(VERIFY_BANNER, FOOTER))
+                                        attachments=art_files(cfg().verification, cfg().footer))
         member = await guild.fetch_member(i.user.id)
         text = await apply_verified(member, account)
         result = discord.ui.LayoutView(timeout=None)
@@ -1661,6 +1693,8 @@ welcome_number = 0
 
 
 def verification_channel(guild):
+    if cfg().verify_channel:
+        return guild.get_channel(cfg().verify_channel)
     return next((c for c in guild.text_channels if re.sub("[^a-z]", "", c.name.lower())
                  in ("verify", "verification")), None)
 
@@ -1679,7 +1713,7 @@ async def refresh_verify_panel(guild):
                 continue
             if VERIFY_START not in ids or VERIFY_INFO in ids or any(isinstance(x, discord.ui.Button) and x.custom_id == VERIFY_START
                                          and (x.style != discord.ButtonStyle.secondary or x.label != "Verify with Monolith") for x in layout.walk_children()):
-                msg = await msg.edit(view=verify_panel(), attachments=art_files(VERIFY_BANNER, FOOTER))
+                msg = await msg.edit(view=verify_panel(), attachments=art_files(cfg().verification, cfg().footer))
                 layout = discord.ui.LayoutView.from_message(msg, timeout=None)
                 logging.info("Updated verification panel, More Info removed: %s",
                              all(getattr(x, "custom_id", None) != VERIFY_INFO for x in layout.walk_children()))
@@ -1692,7 +1726,7 @@ async def refresh_verify_panel(guild):
 async def refresh_ticket_buttons(guild):
     changed = 0
     for room in guild.text_channels:
-        if room.category_id != CATEGORY_ID or not ticket_state(room):
+        if room.category_id != cfg().category or not ticket_state(room):
             continue
         try:
             async for message in room.history(limit=5, oldest_first=True):
@@ -1716,29 +1750,39 @@ async def refresh_ticket_buttons(guild):
 
 
 async def welcome_member(member):
+    if isinstance(member.guild, discord.Guild):
+        await server_setup.load(member.guild)
+    bind(member.guild)
     global welcome_number
-    channel = member.guild.get_channel(WELCOME_CHANNEL)
-    if member.bot or channel is None:
+    channel = member.guild.get_channel(cfg().welcome)
+    if member.bot:
         return
-    unverified = member.guild.get_role(UNVERIFIED_ID)
-    if (unverified and unverified.is_assignable() and not member.get_role(VERIFIED_ID)
-            and not member.get_role(UNVERIFIED_ID)):
+    unverified = member.guild.get_role(cfg().unverified)
+    if (unverified and unverified.is_assignable() and not member.get_role(cfg().verified)
+            and not member.get_role(cfg().unverified)):
         try:
-            await member.add_roles(unverified, reason="Joined Florida State Roleplay")
+            await member.add_roles(unverified, reason="Joined the server")
         except discord.HTTPException as exc:
             logging.warning("Could not assign the Unverified role: %s", exc.status)
+    if channel is None:
+        return
     verification = verification_channel(member.guild)
     link = verification.mention if verification else "the verification panel"
-    if member.guild.member_count:
-        line = WELCOME_LINES[welcome_number % len(WELCOME_LINES)]
+    if cfg().greeting:
+        text = (cfg().greeting.replace("{who}", member.mention).replace("{server}", cfg().brand)
+                .replace("{count}", f"{member.guild.member_count or 0:,}"))
+    elif member.guild.member_count:
+        lines = WELCOME_LINES if cfg().florida else WELCOME_LINES[:4]
+        line = lines[welcome_number % len(lines)]
         welcome_number += 1
-        text = line.format(who=member.mention, count=f"{member.guild.member_count:,}")
+        text = line.format(who=member.mention, count=f"{member.guild.member_count:,}").replace("Florida State Roleplay", cfg().brand)
     else:
-        text = f"Welcome to **Florida State Roleplay**, {member.mention}!"
-    wave = icons.get("wave") or "\U0001f44b"
+        text = f"Welcome to **{cfg().brand}**, {member.mention}!"
+    wave = cfg().icons.get("wave") or "\U0001f44b"
     joined = int(member.joined_at.timestamp()) if member.joined_at else int(discord.utils.utcnow().timestamp())
+    hint = f"\n-# Can't chat yet? Verify in {link} to get started." if cfg().verified else ""
     try:
-        msg = await channel.send(f"{wave} {text}\n-# Can't chat yet? Verify in {link} to get started.",
+        msg = await channel.send(f"{wave} {text}{hint}",
             allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=[member], replied_user=False),
             nonce=f"w{(member.id << 32) + joined:x}"[-25:])
         await msg.add_reaction("\U0001f44b")
@@ -1756,7 +1800,7 @@ reviews = {}
 
 def review_view(member, form, account, review_id):
     ui = discord.ui
-    title = "General Support" if form.kind == "question" else form.title
+    title = form.title
     if account:
         uid = account["id"]
         roblox = (f"[{clean(account['name'])}](https://www.roblox.com/users/{uid}/profile) "
@@ -1768,7 +1812,7 @@ def review_view(member, form, account, review_id):
         ui.Separator(),
         ui.TextDisplay(f"**User Information**\n- **Discord User:** {member.mention} ({member.id})\n- **Roblox User:** {roblox}"),
     )
-    reason_index = {"question": 0, "report": 1, "appeal": 2, "purchase": 3}[form.kind]
+    reason_index = -1 if form.kind in cfg().data.get("forms", {}) else {"question": 0, "report": 1, "appeal": 2, "purchase": 3}[form.kind]
     for n, (label, field) in enumerate(form.answers):
         if field.value.strip():
             heading = "Ticket Reason" if n == reason_index else label
@@ -1804,7 +1848,7 @@ async def submit_review(i, key):
 
 class Request(discord.ui.Modal):
     def __init__(self, staff, category, panel, kind="question"):
-        title, questions = FORMS[kind]
+        title, questions = cfg().forms[kind]
         super().__init__(title=title, timeout=600)
         self.staff, self.category, self.panel = staff, category, panel
         self.kind = kind
@@ -1818,6 +1862,7 @@ class Request(discord.ui.Modal):
             self.answers.append((label, field))
 
     async def on_submit(self, i):
+        bind(i.guild)
         if any(field.required and not field.value.strip() for _, field in self.answers):
             return await i.response.send_message("Complete all required answers. Please try again.", ephemeral=True)
         try:
@@ -1828,13 +1873,15 @@ class Request(discord.ui.Modal):
         reviews[review_id] = ((i.guild.id, i.user.id), self, account)
         asyncio.get_running_loop().call_later(600, reviews.pop, review_id, None)
         await i.response.send_message(view=review_view(i.user, self, account, review_id),
-                                      files=art_files(FOOTER), ephemeral=True,
+                                      files=art_files(cfg().footer), ephemeral=True,
                                       allowed_mentions=discord.AllowedMentions.none())
 
     async def open(self, i, account):
         g = i.guild
         async def send(text):
             await status_update(i, text)
+        if (self.staff, self.category) != (cfg().staff, cfg().category):
+            return await send("Ticket routing changed. Please open a new form.")
         role,cat = g.get_role(self.staff),g.get_channel(self.category)
         if not role or role.is_default() or not isinstance(cat,discord.CategoryChannel):
             return await send("Staff need to update this panel.")
@@ -1844,9 +1891,9 @@ class Request(discord.ui.Modal):
                 return await send(f"You already have a ticket in {ch.mention}.")
         name = account["name"] if account else ""
         result = await account_details(account) if account else None
-        image = await get_banner(self.panel.channel)
-        files = art_files(FOOTER)
-        banner = BANNER_URL
+        image = await get_banner(self.panel.channel) if cfg().opening == BANNER_URL else None
+        files = art_files(cfg().opening, cfg().footer)
+        banner = art_url(cfg().opening)
         if image:
             files.append(discord.File(io.BytesIO(image),filename=BANNER_NAME))
             banner = "attachment://" + BANNER_NAME
@@ -1878,11 +1925,16 @@ async def on_interaction(i):
         return await confirm_verification(i, key)
     if not i.guild:
         return
+    if isinstance(i.guild, discord.Guild):
+        await server_setup.load(i.guild)
+    bind(i.guild)
+    if key.startswith(server_setup.PREFIX):
+        return await server_setup.handle(i, key)
     if key in VERIFY_START_IDS:
         await begin_verification(i)
         if key != VERIFY_START:
             try:
-                await i.message.edit(view=verify_panel(), attachments=art_files(VERIFY_BANNER, FOOTER))
+                await i.message.edit(view=verify_panel(), attachments=art_files(cfg().verification, cfg().footer))
             except discord.HTTPException as exc:
                 logging.warning("Legacy verification post refresh failed: %s", exc.status)
         return
@@ -1901,18 +1953,20 @@ async def on_interaction(i):
     _,action,rid,target = key.split(":")
     if action == "high":
         return await i.response.send_message("Please use the mailbox icon to open an Assistance ticket.", ephemeral=True)
-    if key in OPEN_IDS:
+    if action == "open":
+        if not cfg().staff or not cfg().category:
+            return await i.response.send_message("Ask an administrator to complete !setup.", ephemeral=True)
         return await i.response.send_message(
-            str(icons.get("wave") or "\U0001f44b") + " What can I help you with today?",
+            str(cfg().icons.get("wave") or "\U0001f44b") + " What can I help you with today?",
             ephemeral=True, view=category_menu(i.user.id))
     if action == "form":
-        if rid not in FORMS or target != str(i.user.id):
+        if rid not in cfg().forms or target != str(i.user.id):
             return await i.response.send_message("Please select Open to start your own request.", ephemeral=True)
-        return await i.response.send_modal(Request(STAFF_ID, CATEGORY_ID, i.message, rid))
+        return await i.response.send_modal(Request(cfg().staff, cfg().category, i.message, rid))
     if not is_staff(i.user):
         return await i.response.send_message("Only staff can claim or close tickets.",ephemeral=True)
     state = ticket_state(i.channel)
-    if not state or state[0] != target or rid != str(STAFF_ID):
+    if not state or state[0] != target or rid != str(cfg().staff):
         return await i.response.send_message("This ticket is no longer active.",ephemeral=True)
     if i.channel_id in closing:
         return await i.response.send_message("This ticket is being archived.", ephemeral=True)
@@ -1922,21 +1976,85 @@ async def on_interaction(i):
         return await i.response.send_modal(CloseTicket(i.channel_id, target))
 
 
+def default_settings(guild):
+    # Snowflakes are unique to a server. Do not inherit Florida's roles or branding elsewhere.
+    fl = guild is None or bool(guild.get_role(STAFF_ID) or guild.get_channel(CATEGORY_ID)
+                               or guild.get_role(VERIFIED_ID))
+    brand = "Florida State Roleplay" if fl else guild.name[:80]
+    return SimpleNamespace(
+        florida=fl, locked=False, brand=brand, greeting="", icons={} if guild else icons, options=DASH_OPTIONS,
+        category=CATEGORY_ID if fl else 0, transcript_channel=TRANSCRIPT_CHANNEL if fl else 0,
+        staff=STAFF_ID if fl else 0, management=TEAMS[1][0] if fl else 0, directive=TEAMS[2][0] if fl else 0,
+        welcome=WELCOME_CHANNEL if fl else 0, verify_channel=0,
+        verified=VERIFIED_ID if fl else 0, unverified=UNVERIFIED_ID if fl else 0,
+        pings=PING_ROLES if fl else (), protected=WHITELIST_ROLES if fl else set(),
+        logo=DASH_LOGO if fl else "📋", mailbox=MAILBOX if fl else "📬",
+        title="Support & Assistance", button="Open",
+        description="Ask a question, submit a report, appeal a decision, or claim a purchase.",
+        dashboard_text=("Review the **Discord Rules** and **In-Game Rules**, check your eligibility for the **Whitelisted Group**, or choose your pings under **Notifications**."
+                        if fl else "Review the server rules before participating. Use the menu below to get started."),
+        forms=FORMS.copy(), slugs=CHANNEL_NAMES.copy(), assistance=BANNER_URL if fl else None,
+        transcript=TRANSCRIPT_TOP if fl else None, footer=FOOTER if fl else None,
+        dashboard=DASHBOARD_TOP if fl else None, rules=REGULATIONS_TOP if fl else None,
+        verification=VERIFY_BANNER if fl else None, notifications=NOTIFICATIONS_TOP if fl else None)
+
+
+server_setup.register(bot, default_settings, artwork)
+network_bans.register(bot)
+
+
+@tasks.loop(seconds=60)
+async def member_status():
+    if not bot.is_ready():
+        return
+    total = sum(g.member_count or 0 for g in bot.guilds)
+    try:
+        await bot.change_presence(activity=discord.Activity(
+            type=discord.ActivityType.watching, name=f"Over {total:,} Members"))
+        if member_status.current_loop == 0:
+            logging.info("Watching presence set across %d servers", len(bot.guilds))
+    except (discord.DiscordException, OSError, TimeoutError):
+        logging.warning("Presence update unavailable. Retrying next minute.")
+
+
+@bot.event
+async def on_guild_join(guild):
+    await server_setup.load(guild)
+    bind(guild)
+    match_icons(guild)
+
+
+@bot.event
+async def on_guild_remove(guild):
+    server_setup.forget(guild.id)
+
+
+
 @bot.event
 async def on_ready():
+    await asyncio.gather(*(server_setup.load(g) for g in bot.guilds))
+    for server in bot.guilds:
+        bind(server)
+        match_icons(server)
+    bind(None)
+    if not member_status.is_running():
+        member_status.start()
+    logging.info("Server setup ready for %d servers; setup and owner commands registered: %s",
+                 len(bot.guilds), all(bot.get_command(name) for name in ("setup","globalban","unglobalban")))
     logging.info("Discord connected as %s",bot.user)
     logo = bot.get_emoji(1585139865035481280)
     logging.info("Dashboard emoji available in bot cache: %s", bool(logo and logo.is_usable()))
     category = bot.get_channel(CATEGORY_ID)
     if category:
+        bind(category.guild)
         g = category.guild
         logging.info("Whitelist setup: group=%s key=%s eligible roles=%d/%d",
                      bool(WHITELIST_GROUP), bool(os.getenv("ROBLOX_API_KEY")),
                      sum(g.get_role(rid) is not None for rid in WHITELIST_ROLES), len(WHITELIST_ROLES))
-        for rid in (VERIFIED_ID, UNVERIFIED_ID):
+        for rid in (cfg().verified, cfg().unverified):
             role = g.get_role(rid)
             logging.info("Verification role %s available: %s, manageable: %s", rid, bool(role), bool(role and role.is_assignable() and g.me.guild_permissions.manage_roles))
-        room = g.get_channel(WELCOME_CHANNEL)
+        room = g.get_channel(cfg().welcome)
         logging.info("Welcome channel writable: %s, verification channel: %s, join events: %s, nicknames: %s", bool(room and room.permissions_for(g.me).send_messages), bool(verification_channel(g)), bot.intents.members, g.me.guild_permissions.manage_nicknames)
         match_icons(category.guild)
         dest = log_channel(category.guild)
@@ -1952,7 +2070,7 @@ async def on_ready():
                          load_artwork("discord-regulations", REGULATIONS_TOP))
 
     if category:
-        for rid in PING_ROLES:
+        for rid in cfg().pings:
             role = category.guild.get_role(rid)
             logging.info("Notification role %s (%s) assignable: %s", rid, role.name if role else "missing", can_assign_ping(role))
         await refresh_verify_panel(category.guild)
@@ -2005,4 +2123,5 @@ async def main():
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     asyncio.run(main())
+
 
