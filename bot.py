@@ -741,39 +741,36 @@ def dashboard_page(key):
 
 NOTIFICATIONS_TOP = "https://media.discordapp.net/attachments/1584354612591337492/1585385020166639838/Notifications.png?ex=6b2ec9db&is=6b2d785b&hm=9277eeba8e19d8e26008bff4c5e34d4b5312a6803129ef3774a97eea16f82c8f&format=webp&quality=lossless"
 ICON_NAMES = {
-    "department": ("department", "badge", "police", "building", "shield", "briefcase", "government"),
-    "event": ("event", "calendar", "party", "confetti", "star"),
-    "giveaway": ("giveaway", "gift", "present", "reward", "trophy"),
-    "poll": ("poll", "voting", "vote", "chart", "graph", "ballot", "stats"),
-    "session": ("session", "server", "roblox", "controller", "gamepad", "play"),
-    "shouts": ("shout", "megaphone", "announcement", "speaker", "bullhorn", "broadcast"),
-    "notifications": ("notification", "bell", "ping", "alert"),
-    "discord": ("discord", "book", "rules"),
-    "game": ("erlc", "roblox", "gamepad", "controller"),
-    "group": ("group", "users", "members"),
-    "question": ("question", "help", "support"),
-    "report": ("report", "flag", "warning"),
-    "appeal": ("appeal", "gavel", "scales"),
-    "purchase": ("purchase", "cart", "shopping", "store", "bag"),
-    "claim": ("checkmark", "check", "tick", "approve"),
-    "close": ("crossmark", "xmark", "close", "deny", "trash"),
-    "wave": ("waving", "wave", "hello"),
+    "department": ("department", "badge"),
+    "event": ("clock", "EventTeamLogo_Old"),
+    "giveaway": ("BlueRibbon", "RobuxIcon"),
+    "poll": ("vote", "chart"),
+    "session": ("ERLC", "RobloxLogo"),
+    "shouts": ("alert", "notifications"),
+    "notifications": ("notifications",),
+    "discord": ("DiscordLogo", "discord"),
+    "game": ("ERLC", "RobloxLogo"),
+    "group": ("community", "people"),
+    "question": ("support", "info"),
+    "report": ("Report", "reports"),
+    "appeal": ("legal", "moderate"),
+    "purchase": ("cart",),
+    "claim": ("whitecheck", "checkmark"),
+    "close": ("whitecross", "cross"),
+    "wave": ("Wave_animated",),
 }
 icons = {}
 
 
 def match_icons(guild):
-    usable = [(re.sub("[^a-z]", "", e.name.lower()), e) for e in guild.emojis if e.is_usable()]
+    usable = {emoji.name.casefold(): emoji for emoji in guild.emojis if emoji.is_usable()}
     icons.clear()
     for key, aliases in ICON_NAMES.items():
         for alias in aliases:
-            matches = [(name, emoji) for name, emoji in usable
-                       if alias in name and not any(bad in name for bad in ("disabled", "muted", "uncheck"))]
-            if matches:
-                icons[key] = min(matches, key=lambda pair: (pair[0] != alias, "white" not in pair[0], len(pair[0])))[1]
+            if alias.casefold() in usable:
+                icons[key] = usable[alias.casefold()]
                 break
-    logging.info("Matched server icons %s", {key: e.name for key, e in icons.items()})
-    logging.info("Available icon names: %s", ", ".join(e.name for _, e in usable))
+    logging.info("Notification icons: %s", [icons[k].name if k in icons else "fallback" for k in PING_ICONS])
 
 
 async def load_notifications():
@@ -809,6 +806,7 @@ PING_ROLES = (
     1584365326261424209, 1584365313154220122, 1584365274172231831,
     1584365130664255488, 1584365382284738622, 1584365479378558986,
 )
+PING_ICONS = ("department", "event", "giveaway", "poll", "session", "shouts")
 PING_PREFIX = "florida:ping:"
 changing_notifications = set()
 
@@ -844,7 +842,7 @@ def notification_page(member, selected=None, notice=None):
             label = role.name if role else f"Unavailable role {index}"
             row.add_item(ui.Button(
                 label=label[:80], disabled=not available,
-                emoji=icons.get(("department", "event", "giveaway", "poll", "session", "shouts")[index-1]) or icons.get("notifications") or DASH_LOGO,
+                emoji=icons.get(PING_ICONS[index-1]) or icons.get("notifications") or DASH_LOGO,
                 style=discord.ButtonStyle.success if enabled else discord.ButtonStyle.secondary,
                 custom_id=f"{PING_PREFIX}{member.id}:{rid}:{action}",
             ))
