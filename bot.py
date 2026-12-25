@@ -1,0 +1,207 @@
+import asyncio
+import logging
+import os
+from datetime import datetime
+import aiohttp
+from aiohttp import web
+import discord
+from discord.ext import commands
+
+intents = discord.Intents.default()
+intents.message_content = True
+bot = commands.Bot(command_prefix="!", intents=intents, help_command=None,
+                   allowed_mentions=discord.AllowedMentions.none())
+pending = set()
+color = 0xAC7951
+
+async def get(session, url, **params):
+    async with session.get("https://" + url, params=params) as r:
+        r.raise_for_status()
+        return await r.json()
+
+async def lookup(name):
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as s:
+        async with s.post("https://users.roblox.com/v1/usernames/users",
+                          json={"usernames":[name],"excludeBannedUsers":False}) as r:
+            r.raise_for_status()
+            matches = (await r.json())["data"]
+        if not matches:
+            return None
+        uid = matches[0]["id"]
+        user = await get(s, f"users.roblox.com/v1/users/{uid}")
+        extra = await asyncio.gather(
+            get(s,"thumbnails.roblox.com/v1/users/avatar-headshot",
+                userIds=uid,size="150x150",format="Png"),
+            *(get(s,f"friends.roblox.com/v1/users/{uid}/{key}/count")
+              for key in ("friends","followers","followings")), return_exceptions=True)
+        return user, extra
+
+def clean(value):
+    return discord.utils.escape_markdown(value.strip())[:1024] or "None provided"
+
+def details(member, name, concern, notes, result):
+    e = discord.Embed(title="Florida State Roleplay  Assistance", color=color,
+                      description=f"Opened by {member.mention}  �  {member.id}")
+    if result:
+        u, extra = result
+        uid = u["id"]
+        e.url = f"https://www.roblox.com/users/{uid}/profile"
+        e.add_field(name="Roblox profile", value=f"[{clean(u['displayName'])} (@{clean(u['name'])})]({e.url})")
+        e.add_field(name="User ID",value=str(uid))
+        created = int(datetime.fromisoformat(u["created"].replace("Z","+00:00")).timestamp())
+        e.add_field(name="Joined", value=f"<t:{created}:D>")
+        for label,data in zip(("Friends","Followers","Following"),extra[1:]):
+            if isinstance(data,dict) and "count" in data:
+                e.add_field(name=label,value=str(data["count"]))
+        if isinstance(extra[0],dict) and extra[0].get("data"):
+            url = extra[0]["data"][0].get("imageUrl")
+            if url:
+                e.set_thumbnail(url=url)
+        if u.get("description"):
+            e.add_field(name="Roblox bio",value=clean(u["description"]),inline=False)
+        if u.get("isBanned"):
+            e.add_field(name="Account status",value="Banned")
+    else:
+        e.add_field(name="Roblox lookup unavailable", value=clean(name),inline=False)
+    e.add_field(name="Concern",value=clean(concern),inline=False)
+    e.add_field(name="Additional information",value=clean(notes),inline=False)
+    e.set_footer(text="Username supplied by requester  Account ownership unverified")
+    return e
+
+def button(label, key, style):
+    view = discord.ui.View(timeout=None)
+    view.add_item(discord.ui.Button(label=label,custom_id=key,style=style))
+    return view
+
+@bot.command()
+@commands.guild_only()
+@commands.has_guild_permissions(administrator=True)
+async def ticketpanel(ctx, staff: discord.Role, category: discord.CategoryChannel):
+    if staff.is_default() or staff.managed:
+        return await ctx.send("Choose a dedicated staff role.")
+    files = ctx.message.attachments
+    if not files or files[0].content_type not in ("image/webp","image/png","image/jpeg") or files[0].size > 8*1024**2:
+        return await ctx.send("Attach the Assistance banner (WebP, PNG or JPEG up to 8 MB).")
+    intro = discord.Embed(title="How can we help?",color=color,
+        description="Select **Open Ticket** to contact Florida State Roleplay staff privately. Have your Roblox username ready. Never share passwords or verification codes.")
+    banner = discord.Embed().set_image(url="attachment://"+files[0].filename)
+    await ctx.send(file=await files[0].to_file(),embeds=[banner,intro],
+        view=button("Open Ticket",f"fsrp:open:{staff.id}:{category.id}",discord.ButtonStyle.primary))
+
+@ticketpanel.error
+async def panel_error(ctx,error):
+    if isinstance(error,commands.MissingPermissions):
+        return await ctx.send("Only administrators can post this panel.")
+    if isinstance(error,commands.UserInputError):
+        return await ctx.send("Use !ticketpanel @Staff CATEGORY_ID with the Assistance banner attached.")
+    logging.error("Panel failure: %s",error)
+    await ctx.send("Could not post the panel. Check my channel and attachment permissions.")
+
+class Request(discord.ui.Modal,title="Florida State Roleplay  Assistance"):
+    username = discord.ui.TextInput(label="What's your Roblox username?",max_length=20,min_length=3)
+    concern = discord.ui.TextInput(label="What is your concern?",style=discord.TextStyle.paragraph,max_length=512)
+    notes = discord.ui.TextInput(label="Is there anything else we need to know?",required=False,
+                                 style=discord.TextStyle.paragraph,max_length=512)
+
+    def __init__(self,staff,category,panel):
+        super().__init__()
+        self.staff,self.category,self.panel = staff,category,panel
+
+    async def on_submit(self,i):
+        await i.response.defer(ephemeral=True,thinking=True)
+        key = (i.guild.id,i.user.id)
+        if key in pending:
+            return await i.followup.send("Your request is already being processed.")
+        pending.add(key)
+        try:
+            await self.open(i)
+        finally:
+            pending.discard(key)
+
+    async def open(self,i):
+        g = i.guild
+        send = i.followup.send
+        role,cat = g.get_role(self.staff),g.get_channel(self.category)
+        if not role or role.is_default() or not isinstance(cat,discord.CategoryChannel):
+            return await send("Staff need to update this panel.")
+        topic = f"fsrp:{i.user.id}:"
+        for ch in g.text_channels:
+            if (ch.topic or "").startswith(topic):
+                return await send(f"You already have a ticket in {ch.mention}.")
+        name = self.username.value.strip().lstrip("@")
+        if not name or not self.concern.value.strip():
+            return await send("Enter your username and concern. Please try again.")
+        try:
+            result = await lookup(name)
+            if result is None:
+                return await send("Username not found. Try again with your Roblox username instead of your display name.")
+        except (aiohttp.ClientError,TimeoutError,ValueError,KeyError):
+            result = None
+        embed = details(i.user,name,self.concern.value,self.notes.value,result)
+        panel = await self.panel.channel.fetch_message(self.panel.id)
+        file = await panel.attachments[0].to_file()
+        banner = discord.Embed().set_image(url="attachment://"+file.filename)
+        access = discord.PermissionOverwrite(view_channel=True,send_messages=True,read_message_history=True,attach_files=True)
+        perms = {g.default_role:discord.PermissionOverwrite(view_channel=False),role:access,i.user:access,
+                 g.me:discord.PermissionOverwrite(view_channel=True,send_messages=True,read_message_history=True,
+                     attach_files=True,embed_links=True,manage_channels=True,manage_roles=True)}
+        ch = await g.create_text_channel(f"ticket-{i.user.id}",category=cat,topic=topic+str(role.id),overwrites=perms)
+        try:
+            await ch.send(file=file,embeds=[banner,embed],view=button("Close Ticket",f"fsrp:close:{role.id}:{i.user.id}",discord.ButtonStyle.danger))
+        except discord.HTTPException:
+            await ch.delete(reason="Ticket opening failed")
+            raise
+        await send(f"Your private ticket is ready in {ch.mention}.")
+
+    async def on_error(self,i,error):
+        logging.exception("Ticket creation failed")
+        await i.followup.send("Could not open the ticket. Ask an admin to check the panel banner and bot permissions.",ephemeral=True)
+
+@bot.event
+async def on_interaction(i):
+    if i.type != discord.InteractionType.component or not i.guild or i.message.author.id != bot.user.id:
+        return
+    key = i.data.get("custom_id","")
+    if not key.startswith("fsrp:"):
+        return
+    _,action,rid,target = key.split(":")
+    if action == "open":
+        return await i.response.send_modal(Request(int(rid),int(target),i.message))
+    if not (i.user.guild_permissions.administrator or i.user.get_role(int(rid))):
+        return await i.response.send_message("Only staff can close tickets.",ephemeral=True)
+    if i.channel.topic != f"fsrp:{target}:{rid}":
+        return await i.response.send_message("This ticket is no longer active.",ephemeral=True)
+    if action == "close":
+        return await i.response.send_message("Remove requester access and retain the channel for staff?",ephemeral=True,
+            view=button("Confirm Close",f"fsrp:confirm:{rid}:{target}",discord.ButtonStyle.danger))
+    await i.response.defer(ephemeral=True,thinking=True)
+    try:
+        perms = {k:v for k,v in i.channel.overwrites.items() if k.id != int(target)}
+        await i.channel.edit(name=f"closed-{target}",topic=f"closed:{target}:{rid}",overwrites=perms)
+        await i.followup.send("Ticket closed.")
+    except discord.HTTPException:
+        await i.followup.send("Check Manage Channels and Manage Roles permissions.")
+
+@bot.event
+async def on_ready():
+    logging.info("Discord connected as %s",bot.user)
+
+async def health(request):
+    return web.Response(text="ready" if bot.is_ready() else "starting",status=200 if bot.is_ready() else 503)
+
+async def main():
+    token = os.getenv("DISCORD_TOKEN") or os.getenv("BOT_TOKEN") or os.getenv("TOKEN")
+    if not token:
+        raise RuntimeError("Set DISCORD_TOKEN in Render Environment")
+    app = web.Application()
+    app.router.add_get("/",health)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner,"0.0.0.0",int(os.getenv("PORT","10000"))).start()
+    async with bot:
+        await bot.start(token)
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    asyncio.run(main())
+
