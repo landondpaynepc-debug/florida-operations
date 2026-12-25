@@ -1068,7 +1068,7 @@ async def linked_account(guild, user_id):
     app_id = dock_app(guild)
     if not app_id or not guild.me.guild_permissions.view_audit_log:
         return None
-    member = guild.get_member(user_id) or await guild.fetch_member(user_id)
+    member = await guild.fetch_member(user_id)
     if not member.get_role(VERIFIED_ID) or not member.nick:
         return None
     expected = member.nick
@@ -1096,11 +1096,110 @@ async def linked_account(guild, user_id):
     return None
 
 
+VERIFY_WINDOW = 900
+verification_jobs = {}
+
+
+def link_panel(guild, owner):
+    ui = discord.ui
+    view = ui.LayoutView(timeout=None)
+    url = f"https://docksys.xyz/verify?discordId={owner}"
+    view.add_item(ui.Container(
+        ui.MediaGallery().add_item(media=art_url(VERIFY_BANNER)),
+        ui.TextDisplay(dashboard_heading("Verify with Dock")),
+        ui.TextDisplay(
+            f"**{clean(guild.name)}**\nUse your personal link to connect Roblox to your Discord account. "
+            "Once Dock updates your verification in the server, I'll send you a **Confirm Account** button here.\n\n"
+            "If you've finished and haven't received the button, select **Check Status**."),
+        ui.ActionRow(
+            ui.Button(label="Verify with Dock", url=url),
+            ui.Button(label="Check Status", style=discord.ButtonStyle.secondary,
+                      custom_id=f"flverify:retry:{guild.id}:{owner}:0")),
+        ui.TextDisplay("-# I'll check for 15 minutes. Keep your link private. Never send anyone your password or sign-in codes."),
+        footer()))
+    return view
+
+
 async def send_link_instructions(guild, member):
-    view = discord.ui.View(timeout=None)
-    view.add_item(discord.ui.Button(label="Check Again", style=discord.ButtonStyle.primary,
-        custom_id=f"flverify:retry:{guild.id}:{member.id}:0"))
-    await member.send(f"**{clean(guild.name)} | Verification**\nI couldn't confirm a linked Roblox account. Complete verification with Dock in the server, then select **Check Again**. If Dock isn't available, open an Assistance ticket. Never send a password, cookie or login code.", view=view)
+    return await member.send(view=link_panel(guild, member.id), files=art_files(VERIFY_BANNER, FOOTER),
+                             allowed_mentions=discord.AllowedMentions.none())
+
+
+async def send_confirmation(guild, member, account, original):
+    await member.send(view=confirmation_view(guild, member.id, account),
+                      files=art_files(VERIFY_BANNER, FOOTER), nonce=f"verify{original.id}"[-25:],
+                      allowed_mentions=discord.AllowedMentions.none())
+    # The new DM is the actionable one. Retire the old check button.
+    done = discord.ui.LayoutView(timeout=None)
+    done.add_item(discord.ui.TextDisplay("Dock profile found. Check the account details in the confirmation below."))
+    try:
+        await original.edit(view=done, attachments=[])
+    except discord.HTTPException:
+        pass
+
+
+async def wait_for_dock(guild, member, original, wake):
+    pair = (guild.id, member.id)
+    end = asyncio.get_running_loop().time() + VERIFY_WINDOW
+    delay = 1
+    try:
+        while not bot.is_closed():
+            remaining = end - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                break
+            try:
+                await asyncio.wait_for(wake.wait(), min(delay, remaining))
+                wake.clear()
+                # The gateway can deliver role and nickname changes before the audit entry.
+                await asyncio.sleep(1)
+            except asyncio.TimeoutError:
+                pass
+            if asyncio.get_running_loop().time() >= end:
+                break
+            delay = min(60, max(10, delay * 2))
+            if member.id in verifying:
+                continue
+            verifying.add(member.id)
+            try:
+                account = await linked_account(guild, member.id)
+                if account:
+                    await send_confirmation(guild, member, account, original)
+                    return
+            except (discord.Forbidden, discord.NotFound):
+                return
+            except (LinkUnavailable, discord.HTTPException, aiohttp.ClientError, TimeoutError, ValueError, KeyError) as exc:
+                logging.warning("Dock check unavailable: %s", type(exc).__name__)
+            finally:
+                verifying.discard(member.id)
+    finally:
+        current = verification_jobs.get(pair)
+        if current and current[0] is asyncio.current_task():
+            verification_jobs.pop(pair, None)
+
+
+def start_dock_watch(guild, member, original):
+    pair = (guild.id, member.id)
+    previous = verification_jobs.pop(pair, None)
+    if previous:
+        previous[0].cancel()
+    wake = asyncio.Event()
+    task = asyncio.create_task(wait_for_dock(guild, member, original, wake))
+    verification_jobs[pair] = (task, wake, original.id)
+
+
+@bot.event
+async def on_member_update(before, after):
+    job = verification_jobs.get((after.guild.id, after.id))
+    if job and (before.nick != after.nick or before.roles != after.roles):
+        job[1].set()
+
+
+@bot.event
+async def on_audit_log_entry_create(entry):
+    if entry.user_id == DOCK_APP_ID:
+        job = verification_jobs.get((entry.guild.id, getattr(entry.target, "id", None)))
+        if job:
+            job[1].set()
 
 
 VERIFY_BANNER = "https://images-ext-1.discordapp.net/external/yQ8Yft-v_tAz82t4ss6RWsFv7Uq8Zf0i1BYJkGTveL4/https/config.monolithtech.cc/api/public/banners/ef3cab21a11a4af4/926f93ab02ee7088732cd2315027fb23733449a0bd36918c3b51366835ab6cef.png?format=webp&quality=lossless"
@@ -1117,10 +1216,9 @@ def verify_panel():
     view.add_item(ui.Container(
         ui.MediaGallery().add_item(media=art_url(VERIFY_BANNER)),
         ui.TextDisplay(dashboard_heading("Verify with Dock")),
-        ui.TextDisplay("Connect your Roblox account to Florida State Roleplay. Select **Verify with Dock** and check your DMs to confirm your account. Your server nickname will be set to your Roblox username."),
+        ui.TextDisplay("Select **Verify with Dock** to receive a personal verification link in your DMs. After linking Roblox, confirm your account in the next message to sync your server nickname."),
         ui.ActionRow(
-            ui.Button(label="Verify with Dock", style=discord.ButtonStyle.primary, custom_id=VERIFY_START),
-            ui.Button(label="More Info", style=discord.ButtonStyle.secondary, custom_id=VERIFY_INFO)),
+            ui.Button(label="Verify with Dock", style=discord.ButtonStyle.primary, custom_id=VERIFY_START)),
         footer()))
     return view
 
@@ -1158,11 +1256,13 @@ def confirmation_view(guild, owner, account):
     key = f"{guild.id}:{owner}:{account['id']}"
     linked = f"[{clean(account['displayName'])} (@{clean(account['name'])})](https://www.roblox.com/users/{account['id']}/profile)"
     view.add_item(ui.Container(
+        ui.MediaGallery().add_item(media=art_url(VERIFY_BANNER)),
         ui.TextDisplay(dashboard_heading("Confirm your Roblox account")),
         ui.TextDisplay(f"**{clean(guild.name)}**\n{linked} \u00b7 {account['id']}\n\nConfirm only if this is your account. Your server nickname will become **{clean(account['name'])}**. We will never ask for your password or login codes."),
         ui.ActionRow(
             ui.Button(label="Confirm Account", style=discord.ButtonStyle.success, custom_id=f"flverify:confirm:{key}"),
             ui.Button(label="Not My Account", style=discord.ButtonStyle.secondary, custom_id=f"flverify:cancel:{key}")),
+        footer(),
     ))
     return view
 
@@ -1175,11 +1275,8 @@ async def begin_verification(i):
     verifying.add(i.user.id)
     try:
         await i.response.send_message("Check your direct messages from Florida Operations for the next step.", ephemeral=True)
-        account = await linked_account(i.guild, i.user.id)
-        if account:
-            await i.user.send(view=confirmation_view(i.guild, i.user.id, account))
-        else:
-            await send_link_instructions(i.guild, i.user)
+        original = await send_link_instructions(i.guild, i.user)
+        start_dock_watch(i.guild, i.user, original)
     except discord.Forbidden:
         await status_update(i, "I couldn't send you a DM. Allow direct messages from this server and try again.")
     except (LinkUnavailable, discord.HTTPException, aiohttp.ClientError, TimeoutError, ValueError, KeyError) as exc:
@@ -1215,10 +1312,13 @@ async def confirm_verification(i, key):
     guild = bot.get_guild(int(parts[2]))
     if not guild or (discord.utils.utcnow() - i.message.created_at).total_seconds() > 900:
         return await i.response.send_message("This request expired. Start again from the verification panel.")
+    job = verification_jobs.get((guild.id, i.user.id))
+    if parts[1] == "retry" and job and job[2] != i.message.id:
+        return await i.response.send_message("Use your most recent verification link.")
     if parts[1] == "cancel":
         result = discord.ui.LayoutView(timeout=None)
         result.add_item(discord.ui.TextDisplay("No changes made. Check your linked account in Dock before starting again."))
-        return await i.response.edit_message(view=result)
+        return await i.response.edit_message(view=result, attachments=[])
     if i.user.id in verifying:
         return await i.response.send_message("Your request is already in progress.")
     verifying.add(i.user.id)
@@ -1226,14 +1326,20 @@ async def confirm_verification(i, key):
         await i.response.defer()
         account = await linked_account(guild, i.user.id)
         if not account:
-            return await i.user.send("Dock has not confirmed a profile yet. Complete the Dock link and select **Check Again**. If you need help, open an Assistance ticket.")
-        if parts[1] == "retry" or str(account["id"]) != parts[4]:
-            return await i.message.edit(view=confirmation_view(guild, i.user.id, account))
+            return await i.user.send("I haven't detected a verified profile yet. Finish linking through Dock and select **Check Status**. If you need help, open an Assistance ticket.")
+        if parts[1] == "retry":
+            await send_confirmation(guild, i.user, account, i.message)
+            if job:
+                job[0].cancel()
+            return
+        if str(account["id"]) != parts[4]:
+            return await i.message.edit(view=confirmation_view(guild, i.user.id, account),
+                                        attachments=art_files(VERIFY_BANNER, FOOTER))
         member = await guild.fetch_member(i.user.id)
         text = await apply_verified(member, account)
         result = discord.ui.LayoutView(timeout=None)
         result.add_item(discord.ui.Container(discord.ui.TextDisplay(text)))
-        await i.message.edit(view=result)
+        await i.message.edit(view=result, attachments=[])
     except (LinkUnavailable, discord.HTTPException, aiohttp.ClientError, TimeoutError, ValueError, KeyError) as exc:
         logging.warning("Account confirmation failed: %s", type(exc).__name__)
         await i.user.send("Verification could not finish. Try again or contact staff through Assistance.")
@@ -1260,6 +1366,29 @@ welcome_number = 0
 def verification_channel(guild):
     return next((c for c in guild.text_channels if re.sub("[^a-z]", "", c.name.lower())
                  in ("verify", "verification")), None)
+
+
+async def refresh_verify_panel(guild):
+    room = verification_channel(guild)
+    if not room or not room.permissions_for(guild.me).read_message_history:
+        return
+    try:
+        async for msg in room.history(limit=100):
+            if msg.author.id != bot.user.id or not msg.components:
+                continue
+            layout = discord.ui.LayoutView.from_message(msg, timeout=None)
+            ids = {getattr(x, "custom_id", None) for x in layout.walk_children()}
+            if VERIFY_START not in ids:
+                continue
+            if VERIFY_INFO in ids:
+                msg = await msg.edit(view=verify_panel(), attachments=art_files(VERIFY_BANNER, FOOTER))
+                layout = discord.ui.LayoutView.from_message(msg, timeout=None)
+                logging.info("Updated verification panel, More Info removed: %s",
+                             all(getattr(x, "custom_id", None) != VERIFY_INFO for x in layout.walk_children()))
+            else:
+                logging.info("Verification panel has single action")
+    except discord.HTTPException as exc:
+        logging.warning("Could not refresh verification panel: %s", exc.status)
 
 
 async def welcome_member(member):
@@ -1490,6 +1619,7 @@ async def on_ready():
         for rid in PING_ROLES:
             role = category.guild.get_role(rid)
             logging.info("Notification role %s (%s) assignable: %s", rid, role.name if role else "missing", can_assign_ping(role))
+        await refresh_verify_panel(category.guild)
         await refresh_notification_menu(category.guild)
 
     if category and dest and dest.permissions_for(dest.guild.me).read_message_history:
