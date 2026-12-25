@@ -202,7 +202,7 @@ def assistance_view(url="attachment://" + BANNER_NAME):
         ui.Separator(),
         ui.TextDisplay("**How can we assist you?**\nHave a question or need help with a server issue? Open a private ticket with the Florida State Roleplay staff team."),
         row("Assistance", "Select the book icon and enter your Roblox username and a brief description of your concern.", "\U0001f4d6", "open"),
-        ui.TextDisplay("-# Staff can review closed tickets for moderation and support quality.")
+        ui.TextDisplay("-# Closing a ticket permanently deletes the channel and its messages.")
     )
     view = ui.LayoutView(timeout=None)
     view.add_item(card)
@@ -300,15 +300,17 @@ async def on_interaction(i):
     if action == "claim":
         return await claim(i)
     if action == "close":
-        return await i.response.send_message("Remove requester access and retain the channel for staff?",ephemeral=True,
-            view=button("Confirm Close",f"fsrp:confirm:{rid}:{target}",discord.ButtonStyle.danger))
-    await i.response.defer(ephemeral=True,thinking=True)
+        return await i.response.send_message("Permanently delete this ticket and all its messages? This cannot be undone.",ephemeral=True,
+            view=button("Close & Delete",f"fsrp:confirm:{rid}:{target}",discord.ButtonStyle.danger))
+    if action != "confirm" or not isinstance(i.channel, discord.TextChannel):
+        return
+    await i.response.defer()
     try:
-        perms = {k:v for k,v in i.channel.overwrites.items() if k.id != int(target)}
-        await i.channel.edit(name=f"closed-{target}",topic=f"closed:{target}:{rid}",overwrites=perms)
-        await i.followup.send("Ticket closed.")
+        await i.channel.delete(reason=f"Assistance ticket closed by staff member {i.user.id}")
+    except discord.NotFound:
+        return
     except discord.HTTPException:
-        await i.followup.send("Check Manage Channels and Manage Roles permissions.")
+        await i.followup.send("Ticket deletion failed. Check my Manage Channels permission and try again.", ephemeral=True)
 
 @bot.event
 async def on_ready():
