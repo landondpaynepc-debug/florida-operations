@@ -993,21 +993,33 @@ def whitelist_view(member, account, notice="", accepted=False, retry=False):
 
 async def check_whitelist_access():
     # Read-only. Never log the API key, account data or pending requests.
-    key = os.getenv("ROBLOX_API_KEY")
+    key = os.getenv("ROBLOX_API_KEY", "").strip()
     if not key:
         return
     url = f"https://apis.roblox.com/cloud/v2/groups/{WHITELIST_GROUP}/join-requests"
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=7)) as session:
             async with session.get(url, headers={"x-api-key": key}, allow_redirects=False,
-                                   params={"maxPageSize": 1, "filter": "user == 'users/1'"}) as r:
+                                   params={"maxPageSize": 1}) as r:
                 if r.status == 200 and isinstance(await r.json(), dict):
                     logging.info("Roblox whitelist read access confirmed for group %s", WHITELIST_GROUP)
+                    return
                 else:
                     body = (await r.text()).lower()
                     reason = next((s for s in ("ip address", "scope", "permission", "invalid api key",
-                                                "expired", "filter") if s in body), "unknown")
+                                                "expired", "filter", "group not found", "not_found",
+                                                "not found", "invalid group", "invalid key",
+                                                "not authorized", "not enabled", "forbidden") if s in body), "unknown")
                     logging.warning("Roblox whitelist read check HTTP %s (%s)", r.status, reason)
+            async with session.get(f"https://groups.roblox.com/v1/groups/{WHITELIST_GROUP}",
+                                   allow_redirects=False) as public:
+                info = await public.json() if public.status == 200 else {}
+                logging.info("Roblox whitelist public group HTTP %s, ID matches=%s, manual approval=%s",
+                             public.status, str(info.get("id")) == WHITELIST_GROUP,
+                             info.get("publicEntryAllowed") is False)
+            async with session.get(url.rsplit("/", 1)[0], headers={"x-api-key": key},
+                                   allow_redirects=False) as cloud:
+                logging.info("Roblox whitelist group read HTTP %s", cloud.status)
     except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
         logging.warning("Roblox whitelist read check unavailable (%s)", type(exc).__name__)
 
@@ -1016,7 +1028,7 @@ async def approve_pending(member, uid):
     # Use only the request returned for this exact Roblox user in the configured group.
     path = f"groups/{WHITELIST_GROUP}/join-requests"
     cloud = "https://apis.roblox.com/cloud/v2/"
-    headers = {"x-api-key": os.environ["ROBLOX_API_KEY"]}
+    headers = {"x-api-key": os.environ["ROBLOX_API_KEY"].strip()}
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=7)) as session:
         async with session.get(cloud + path, headers=headers, allow_redirects=False,
                                params={"filter": f"user == 'users/{uid}'"}) as response:
