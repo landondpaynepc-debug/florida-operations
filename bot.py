@@ -642,7 +642,7 @@ async def get_banner(channel=None):
 
 DASHBOARD_TOP = "https://images-ext-1.discordapp.net/external/SY8f34sSKGW6Jt01de-FgtmqzHzQWxvfZSFk2HH-EpA/https/config.monolithtech.cc/api/public/banners/fc386eed82cd8280/55a53ac1d6658cf760e27a4cfa3ccfa4b80aadc4aff9552a6616b23a7dfe9dd4.png?format=webp&quality=lossless"
 REGULATIONS_TOP = "https://images-ext-1.discordapp.net/external/aNv-oySSzoHZmZ6I62zObwNtyiWGQ4HiIr-7kel8Q2M/https/config.monolithtech.cc/api/public/banners/6c75c6c3c7d757dd/4e0cb2528d483ab1a6aade18c3631432b9fb93a9e1c2f3572c1a387de3830d0a.png?format=webp&quality=lossless&width=640&height=192"
-DASH_MENU = "florida:dashboard:menu"
+LEGACY_DASH_MENU = "florida:dashboard:menu"
 COMMUNITY_GROUP_URL = "https://www.roblox.com/communities/550341887/Florida-State-Roleplay-Main-Group-mfrpvc#!/about"
 DASH_OPTIONS = (
     ("discord", "Discord Rules", "Read before posting in Discord."),
@@ -651,6 +651,9 @@ DASH_OPTIONS = (
     ("group", "Whitelisted Group", "Temporarily unavailable."),
     ("notifications", "Notifications", "Choose which pings you receive."),
 )
+# Bump the version when adding options so older workers ignore the new menu.
+DASH_MENU = "florida:dashboard:menu:v2"
+DASH_MENU_IDS = {LEGACY_DASH_MENU, DASH_MENU}
 
 DISCORD_RULES = (
     ("Nicknames", "Use your Roblox username as your Discord nickname. Department members must put their callsign first, as in \u0060[callsign] | [Roblox username]\u0060."),
@@ -922,9 +925,12 @@ async def refresh_notification_menu(guild):
                     continue
                 view = discord.ui.LayoutView.from_message(message, timeout=None)
                 menu = next((item for item in view.walk_children()
-                             if getattr(item, "custom_id", None) == DASH_MENU), None)
-                wanted = [(key, desc, getattr(icons.get(key), "id", None)) for key, _, desc in DASH_OPTIONS]
-                if menu and [(o.value, o.description, getattr(o.emoji, "id", None)) for o in menu.options] != wanted:
+                             if getattr(item, "custom_id", None) in DASH_MENU_IDS), None)
+                wanted = [(key, label, desc, getattr(icons.get(key), "id", None))
+                          for key, label, desc in DASH_OPTIONS]
+                if menu and (menu.custom_id != DASH_MENU or
+                             [(o.value, o.label, o.description, getattr(o.emoji, "id", None))
+                              for o in menu.options] != wanted):
                     await message.edit(view=dashboard_view(), attachments=art_files(DASHBOARD_TOP, FOOTER))
                     logging.info("Refreshed existing dashboard menu")
                 current = await channel.fetch_message(message.id)
@@ -932,7 +938,7 @@ async def refresh_notification_menu(guild):
                 options = [(o.value, o.label, o.description)
                            for item in check.walk_children() if getattr(item, "custom_id", None) == DASH_MENU
                            for o in item.options]
-                logging.info("Live dashboard matches all options: %s", tuple(options) == DASH_OPTIONS)
+                logging.info("Live versioned dashboard matches all options: %s", tuple(options) == DASH_OPTIONS)
         except discord.HTTPException as exc:
             logging.warning("Dashboard refresh unavailable: %s", exc.status)
 
@@ -940,15 +946,18 @@ async def refresh_notification_menu(guild):
 async def select_dashboard(i):
     values = i.data.get("values", [])
     if len(values) != 1 or values[0] not in {key for key, _, _ in DASH_OPTIONS}:
-        return await i.response.send_message("Please select a dashboard section.", ephemeral=True)
+        return await i.response.send_message("Reopen the dashboard menu and select an option.", ephemeral=True)
     if values[0] == "notifications":
         view, files = notification_page(i.user)
     else:
         view, files = dashboard_page(values[0])
     await i.response.send_message(view=view, files=files, ephemeral=True,
                                   allowed_mentions=discord.AllowedMentions.none())
+    logging.info("Sent private dashboard page: %s", values[0])
     # Reset the selection without replacing the panel or its uploaded artwork.
     try:
+        if i.data.get("custom_id") == LEGACY_DASH_MENU:
+            return await i.message.edit(view=dashboard_view(), attachments=art_files(DASHBOARD_TOP, FOOTER))
         reset = discord.ui.LayoutView.from_message(i.message, timeout=None)
         await i.message.edit(view=reset)
     except discord.HTTPException as exc:
@@ -958,7 +967,7 @@ async def select_dashboard(i):
 def is_dashboard(message, bot_id):
     # Match both original top-level action rows and rows nested in a container.
     def has_menu(component):
-        return component.get("custom_id") == DASH_MENU or any(
+        return component.get("custom_id") in DASH_MENU_IDS or any(
             has_menu(child) for child in component.get("components", [])
         )
     return message.author.id == bot_id and any(has_menu(item.to_dict()) for item in message.components)
@@ -1731,7 +1740,7 @@ async def on_interaction(i):
         return await submit_review(i, key)
     if key.startswith(PING_PREFIX):
         return await change_notification(i, key)
-    if key == DASH_MENU:
+    if key in DASH_MENU_IDS:
         return await select_dashboard(i)
     if not key.startswith(("fsrp:", "flmenu:")) or key.count(":") != 3:
         return
