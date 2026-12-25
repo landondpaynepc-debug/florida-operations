@@ -48,7 +48,7 @@ def clean(value):
 
 def profile(name, result):
     if not result:
-        return discord.ui.TextDisplay("**Roblox**  No confirmed Dock profile available")
+        return discord.ui.TextDisplay("**Roblox**  No confirmed Monolith profile available")
     user, extra = result
     uid = user["id"]
     joined = int(datetime.fromisoformat(user["created"].replace("Z","+00:00")).timestamp())
@@ -60,7 +60,7 @@ def profile(name, result):
         text += "\n**Account banned**"
     if user.get("description"):
         text += "\n-# " + clean(user["description"]).replace("\n"," ")[:300]
-    text += "\n-# Account linked through Dock"
+    text += "\n-# Account linked through Monolith"
     if isinstance(extra[0],dict) and extra[0].get("data"):
         url = extra[0]["data"][0].get("imageUrl")
         if url:
@@ -1051,109 +1051,94 @@ class LinkUnavailable(Exception):
     pass
 
 
-DOCK_APP_ID = 1417331513791348858
+MONOLITH_APP_ID = 1535138711816118333
 
 
-def dock_app(guild):
-    # Pin the installed Dock integration. A bot with the same display name must not qualify.
-    if any(r.is_bot_managed() and r.tags.bot_id == DOCK_APP_ID for r in guild.roles):
-        return DOCK_APP_ID
+def monolith_app(guild):
+    # Pin the installed Monolith integration. A bot with the same display name must not qualify.
+    if any(r.is_bot_managed() and r.tags.bot_id == MONOLITH_APP_ID for r in guild.roles):
+        return MONOLITH_APP_ID
     return None
 
 
-async def check_monolith(guild):
-    # Check bot identities and public verification buttons without logging any links.
+MONOLITH_PANEL_ID = 1584349466109026415
+
+
+def is_monolith_panel(message):
+    if message.author.id != MONOLITH_APP_ID or not message.author.bot or not message.components:
+        return False
+    layout = discord.ui.LayoutView.from_message(message, timeout=None)
+    return any(isinstance(item, discord.ui.Button) and item.custom_id and not item.disabled
+               and (item.label or "").strip().casefold() == "verify with monolith"
+               for item in layout.walk_children())
+
+
+async def monolith_panel_url(guild):
+    # Monolith issues member-specific links only to the person who clicks its
+    # own interaction. Never forward a signed URL or a per-user token.
     room = verification_channel(guild)
-    apps = [r.tags.bot_id for r in guild.roles if r.is_bot_managed() and "monolith" in r.name.lower()]
-    logging.info("Monolith integrations: %s", apps)
-    if not room or not room.permissions_for(guild.me).read_message_history:
-        return
-    async for msg in room.history(limit=100):
-        if not msg.author.bot:
-            continue
-        view = discord.ui.LayoutView.from_message(msg, timeout=None)
-        buttons = [b for b in view.walk_children() if isinstance(b, discord.ui.Button)]
-        if any("verif" in (b.label or "").lower() for b in buttons):
-            logging.info("Verification source app=%s name=%s panel=%s verification controls=%s",
-                        msg.author.id, msg.author.name, msg.id,
-                        [(b.label, bool(b.url)) for b in buttons if "verif" in (b.label or "").lower()])
-    if guild.me.guild_permissions.view_audit_log:
-        for app in apps:
-            nick = role = False
-            async for entry in guild.audit_logs(user=discord.Object(id=app), limit=100):
-                if entry.action == discord.AuditLogAction.member_update:
-                    nick |= bool(getattr(entry.after, "nick", None))
-                if entry.action == discord.AuditLogAction.member_role_update:
-                    role |= any(r.id == VERIFIED_ID for r in getattr(entry.after, "roles", []))
-            logging.info("Monolith app %s: nickname changes=%s, verified grants=%s", app, nick, role)
+    if not room or not monolith_app(guild):
+        raise LinkUnavailable()
+    try:
+        message = await room.fetch_message(MONOLITH_PANEL_ID)
+        if is_monolith_panel(message):
+            return message.jump_url
+    except discord.NotFound:
+        pass
+    # The server may have reposted Monolith's panel.
+    async for message in room.history(limit=100):
+        if is_monolith_panel(message):
+            return message.jump_url
+    raise LinkUnavailable()
 
 
-async def check_dock_signals(guild):
-    """Report capabilities only. Do not log member IDs, names, audit reasons or tokens."""
-    if not dock_app(guild) or not guild.me.guild_permissions.view_audit_log:
+async def check_monolith(guild):
+    try:
+        await monolith_panel_url(guild)
+        logging.info("Monolith verification button confirmed on official Discord panel")
+    except (discord.HTTPException, LinkUnavailable):
+        logging.warning("Monolith verification panel unavailable")
+    if not guild.me.guild_permissions.view_audit_log:
         return
     try:
-        dock = await guild.fetch_member(DOCK_APP_ID)
-        verified = guild.get_role(VERIFIED_ID)
-        unverified = guild.get_role(UNVERIFIED_ID)
-        logging.info("Dock access: Manage Roles=%s, Manage Nicknames=%s, above Verified=%s, above Unverified=%s",
-                     dock.guild_permissions.manage_roles, dock.guild_permissions.manage_nicknames,
-                     bool(verified and dock.top_role > verified), bool(unverified and dock.top_role > unverified))
-        logging.info("Dock role names match screenshot: verified=%s, unverified=%s",
-                     bool(verified and "verifiedmember" in re.sub("[^a-z]","",verified.name.lower())),
-                     bool(unverified and "unverified" in re.sub("[^a-z]","",unverified.name.lower())))
+        nick = grants = supported = False
+        async for event in guild.audit_logs(user=discord.Object(id=MONOLITH_APP_ID), limit=100):
+            if event.action == discord.AuditLogAction.member_update:
+                value = getattr(event.after, "nick", None)
+                if value:
+                    nick = True
+                    supported |= bool(monolith_username(value))
+            if event.action == discord.AuditLogAction.member_role_update:
+                grants |= any(r.id == VERIFIED_ID for r in getattr(event.after, "roles", []))
+        logging.info("Monolith history: verified grants=%s, nickname updates=%s, format recognized=%s",
+                     grants, nick, supported)
     except discord.HTTPException as exc:
-        logging.warning("Dock permission check unavailable: %s", exc.status)
-    nick = role = profile = panel = False
-    try:
-        async for entry in guild.audit_logs(user=discord.Object(id=DOCK_APP_ID), limit=100):
-            if entry.action == discord.AuditLogAction.member_update:
-                nick |= bool(getattr(entry.after, "nick", None))
-            if entry.action == discord.AuditLogAction.member_role_update:
-                role |= any(r.id == VERIFIED_ID for r in getattr(entry.after, "roles", []))
-            if entry.action in (discord.AuditLogAction.member_role_update, discord.AuditLogAction.member_update):
-                profile |= bool(re.search(r"roblox(?: user)? id\s*[:=#]\s*[0-9]+", entry.reason or "", re.I))
-        for room in guild.text_channels:
-            slug = re.sub(r"[^a-z]", "", room.name.lower())
-            if slug not in ("verify","verification","verificationlog","verificationlogs","docklogs","verifylogs"):
-                continue
-            p = room.permissions_for(guild.me)
-            if not p.read_message_history or not p.view_channel:
-                continue
-            async for msg in room.history(limit=50):
-                if msg.author.id != DOCK_APP_ID:
-                    continue
-                panel = True
-                profile |= bool(re.search(r"roblox\.com/users/[0-9]+", message_body(msg), re.I))
-        logging.info("Dock evidence in Discord: verified role grants=%s, nickname updates=%s, Roblox IDs=%s, Dock posts=%s",
-                     role, nick, profile, panel)
-    except discord.HTTPException as exc:
-        logging.warning("Dock evidence check unavailable (%s)", exc.status)
+        logging.warning("Monolith verification history unavailable: %s", exc.status)
 
 
-def dock_username(nickname):
-    """Extract the username only from a nickname attributed to Dock."""
+def monolith_username(nickname):
+    """Extract the username only from a nickname attributed to Monolith."""
     if not nickname:
         return None
     value = nickname.strip()
-    # Dock template: {roblox.display} ({roblox.name})
+    # Support display name plus username, or a plain Roblox username.
     suffix = re.fullmatch(r"[^()\r\n]+? *\(@?([A-Za-z0-9_]{3,20})\)", value)
     if suffix:
         return suffix[1]
     # Also support {roblox.name} and department callsigns.
-    name = value.rsplit("|", 1)[-1].strip()
+    name = value.rsplit("|", 1)[-1].strip().removeprefix("@")
     return name if re.fullmatch(r"[A-Za-z0-9_]{3,20}", name) else None
 
 
 async def linked_account(guild, user_id):
-    # Dock manages the Verified role. Confirm its Discord evidence before syncing.
+    # Monolith manages the Verified role. Confirm its Discord evidence before syncing.
     # A role or a self-edited nickname alone is not ownership evidence.
-    app_id = dock_app(guild)
+    app_id = monolith_app(guild)
     if not app_id or not guild.me.guild_permissions.view_audit_log:
         return None
     member = await guild.fetch_member(user_id)
     if not member.get_role(VERIFIED_ID) or not member.nick:
-        logging.debug("Missing Dock sync: has role=%s, has nickname=%s", bool(member.get_role(VERIFIED_ID)), bool(member.nick))
+        logging.debug("Missing Monolith sync: has role=%s, has nickname=%s", bool(member.get_role(VERIFIED_ID)), bool(member.nick))
         return None
     expected = member.nick
     async for event in guild.audit_logs(limit=100, action=discord.AuditLogAction.member_update):
@@ -1166,7 +1151,7 @@ async def linked_account(guild, user_id):
             continue
         if event.user_id != app_id or not expected:
             return None
-        name = dock_username(expected)
+        name = monolith_username(expected)
         if not name:
             return None
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6)) as s:
@@ -1184,19 +1169,18 @@ VERIFY_WINDOW = 900
 verification_jobs = {}
 
 
-def link_panel(guild, owner, status=None):
+def link_panel(guild, owner, url, status=None):
     ui = discord.ui
     view = ui.LayoutView(timeout=None)
-    url = f"https://docksys.xyz/verify?discordId={owner}"
     view.add_item(ui.Container(
         ui.MediaGallery().add_item(media=art_url(VERIFY_BANNER)),
-        ui.TextDisplay(dashboard_heading("Verify with Dock")),
+        ui.TextDisplay(dashboard_heading("Verify with Monolith")),
         ui.TextDisplay(
-            f"**{clean(guild.name)}**\nUse your personal link to connect Roblox to your Discord account. "
-            "Once Dock updates your verification in the server, I'll send you a **Confirm Account** button here.\n\n"
+            f"**{clean(guild.name)}**\nOpen the official Monolith post below and select **Verify with Monolith** there to get your personal Roblox verification link. "
+            "Once Monolith updates your verification in the server, I'll send you a **Confirm Account** button here.\n\n"
             + (status or "If you've finished and haven't received the button, select **Check Status**.")),
         ui.ActionRow(
-            ui.Button(label="Verify with Dock", url=url),
+            ui.Button(label="Open Monolith Panel", url=url),
             ui.Button(label="Check Status", style=discord.ButtonStyle.secondary,
                       custom_id=f"flverify:retry:{guild.id}:{owner}:0")),
         ui.TextDisplay("-# I'll check for 15 minutes. Keep your link private. Never send anyone your password or sign-in codes."),
@@ -1205,7 +1189,8 @@ def link_panel(guild, owner, status=None):
 
 
 async def send_link_instructions(guild, member):
-    return await member.send(view=link_panel(guild, member.id), files=art_files(VERIFY_BANNER, FOOTER),
+    url = await monolith_panel_url(guild)
+    return await member.send(view=link_panel(guild, member.id, url), files=art_files(VERIFY_BANNER, FOOTER),
                              allowed_mentions=discord.AllowedMentions.none())
 
 
@@ -1215,14 +1200,14 @@ async def send_confirmation(guild, member, account, original):
                       allowed_mentions=discord.AllowedMentions.none())
     # The new DM is the actionable one. Retire the old check button.
     done = discord.ui.LayoutView(timeout=None)
-    done.add_item(discord.ui.TextDisplay("Dock profile found. Check the account details in the confirmation below."))
+    done.add_item(discord.ui.TextDisplay("Monolith profile found. Check the account details in the confirmation below."))
     try:
         await original.edit(view=done, attachments=[])
     except discord.HTTPException:
         pass
 
 
-async def wait_for_dock(guild, member, original, wake):
+async def wait_for_monolith(guild, member, original, wake):
     pair = (guild.id, member.id)
     end = asyncio.get_running_loop().time() + VERIFY_WINDOW
     delay = 1
@@ -1252,7 +1237,7 @@ async def wait_for_dock(guild, member, original, wake):
             except (discord.Forbidden, discord.NotFound):
                 return
             except (LinkUnavailable, discord.HTTPException, aiohttp.ClientError, TimeoutError, ValueError, KeyError) as exc:
-                logging.warning("Dock check unavailable: %s", type(exc).__name__)
+                logging.warning("Monolith check unavailable: %s", type(exc).__name__)
             finally:
                 verifying.discard(member.id)
     finally:
@@ -1261,13 +1246,13 @@ async def wait_for_dock(guild, member, original, wake):
             verification_jobs.pop(pair, None)
 
 
-def start_dock_watch(guild, member, original):
+def start_monolith_watch(guild, member, original):
     pair = (guild.id, member.id)
     previous = verification_jobs.pop(pair, None)
     if previous:
         previous[0].cancel()
     wake = asyncio.Event()
-    task = asyncio.create_task(wait_for_dock(guild, member, original, wake))
+    task = asyncio.create_task(wait_for_monolith(guild, member, original, wake))
     verification_jobs[pair] = (task, wake, original.id)
 
 
@@ -1280,7 +1265,7 @@ async def on_member_update(before, after):
 
 @bot.event
 async def on_audit_log_entry_create(entry):
-    if entry.user_id == DOCK_APP_ID:
+    if entry.user_id == MONOLITH_APP_ID:
         job = verification_jobs.get((entry.guild.id, getattr(entry.target, "id", None)))
         if job:
             job[1].set()
@@ -1299,10 +1284,10 @@ def verify_panel():
     view = ui.LayoutView(timeout=None)
     view.add_item(ui.Container(
         ui.MediaGallery().add_item(media=art_url(VERIFY_BANNER)),
-        ui.TextDisplay(dashboard_heading("Verify with Dock")),
-        ui.TextDisplay("Select **Verify with Dock** to receive a personal verification link in your DMs. After linking Roblox, confirm your account in the next message to sync your server nickname."),
+        ui.TextDisplay(dashboard_heading("Verify with Monolith")),
+        ui.TextDisplay("Select **Verify with Monolith** for instructions in your DMs. Complete verification on the official Monolith panel, then confirm your Roblox profile here to sync your server nickname."),
         ui.ActionRow(
-            ui.Button(label="Verify with Dock", style=discord.ButtonStyle.secondary, custom_id=VERIFY_START)),
+            ui.Button(label="Verify with Monolith", style=discord.ButtonStyle.secondary, custom_id=VERIFY_START)),
         footer()))
     return view
 
@@ -1360,14 +1345,16 @@ async def begin_verification(i):
     try:
         await i.response.send_message("Check your direct messages from Florida Operations for the next step.", ephemeral=True)
         original = await send_link_instructions(i.guild, i.user)
-        start_dock_watch(i.guild, i.user, original)
+        start_monolith_watch(i.guild, i.user, original)
+    except LinkUnavailable:
+        await status_update(i, "The official Monolith panel is missing. Ask staff to restore it in the verification channel.")
     except discord.Forbidden:
         await status_update(i, "I couldn't send you a DM. Allow direct messages from this server and try again.")
     except (LinkUnavailable, discord.HTTPException, aiohttp.ClientError, TimeoutError, ValueError, KeyError) as exc:
         logging.warning("Verification unavailable: %s (code %s)", type(exc).__name__, getattr(exc, "code", None))
         if isinstance(exc, discord.NotFound) and exc.code == 10062:
             return
-        await status_update(i, "I couldn't check your Dock account. Please try again or open an Assistance ticket.")
+        await status_update(i, "I couldn't check your Monolith account. Please try again or open an Assistance ticket.")
     finally:
         verifying.discard(i.user.id)
 
@@ -1379,9 +1366,9 @@ async def apply_verified(member, account):
             and verified.is_assignable() and unverified.is_assignable()):
         return "Staff need to check Manage Roles and the bot's role position. Please try again once that is fixed."
     if not member.get_role(VERIFIED_ID):
-        return "The Verified role is no longer present. Please complete Dock verification again."
+        return "The Verified role is no longer present. Please complete Monolith verification again."
     if member.get_role(UNVERIFIED_ID):
-        await member.remove_roles(unverified, reason="Confirmed Dock account in DM")
+        await member.remove_roles(unverified, reason="Confirmed Monolith account in DM")
     if member.nick != account["name"]:
         try:
             await member.edit(nick=account["name"], reason="Sync confirmed Roblox username")
@@ -1390,22 +1377,25 @@ async def apply_verified(member, account):
     return f"You're verified in **{clean(guild.name)}** as **{clean(account['name'])}**."
 
 
-async def dock_status(guild, user_id):
+async def monolith_status(guild, user_id):
     member = await guild.fetch_member(user_id)
     if not member.get_role(VERIFIED_ID):
-        return "**Waiting for Dock.** Dock hasn't applied the Verified Member role in this server. Complete the server's Dock verification and select **Check Status**."
+        return "**Waiting for Monolith.** Monolith hasn't applied the Verified Member role in this server. Complete the server's Monolith verification and select **Check Status**."
     if member.id == guild.owner_id:
         return "**Verified role found.** Discord does not let bots change the server owner's nickname. Staff can help with verification."
     if not member.nick:
-        return "**Verified role found.** Dock hasn't set a nickname. Ask staff to check Dock's Manage Nicknames permission and role order."
-    return "**Verified role found.** I couldn't confirm a Dock nickname update yet. Retry after Dock syncs your Roblox account."
+        return "**Verified role found.** Monolith hasn't set a nickname. Ask staff to check Monolith's Manage Nicknames permission and role order."
+    return "**Verified role found.** I couldn't confirm a Monolith nickname update yet. Retry after Monolith syncs your Roblox account."
 
 
 async def verification_notice(i, guild, text):
     try:
-        await i.message.edit(view=link_panel(guild, i.user.id, text),
+        url = await monolith_panel_url(guild)
+        await i.message.edit(view=link_panel(guild, i.user.id, url, text),
                              attachments=art_files(VERIFY_BANNER, FOOTER),
                              allowed_mentions=discord.AllowedMentions.none())
+    except LinkUnavailable:
+        await i.user.send("The official Monolith panel is unavailable. Ask staff to restore it in the verification channel.")
     except discord.HTTPException as exc:
         logging.warning("Verification notice failed (Discord code %s)", exc.code)
 
@@ -1423,7 +1413,7 @@ async def confirm_verification(i, key):
         return await i.response.send_message("Use your most recent verification link.")
     if parts[1] == "cancel":
         result = discord.ui.LayoutView(timeout=None)
-        result.add_item(discord.ui.TextDisplay("No changes made. Check your linked account in Dock before starting again."))
+        result.add_item(discord.ui.TextDisplay("No changes made. Check your linked account in Monolith before starting again."))
         return await i.response.edit_message(view=result, attachments=[])
     if i.user.id in verifying:
         return await i.response.send_message("Your request is already in progress.")
@@ -1438,7 +1428,7 @@ async def confirm_verification(i, key):
             return
         account = await linked_account(guild, i.user.id)
         if not account:
-            return await verification_notice(i, guild, await dock_status(guild, i.user.id))
+            return await verification_notice(i, guild, await monolith_status(guild, i.user.id))
         if parts[1] == "retry":
             await send_confirmation(guild, i.user, account, i.message)
             if job:
@@ -1493,7 +1483,7 @@ async def refresh_verify_panel(guild):
             if VERIFY_START not in ids:
                 continue
             if VERIFY_INFO in ids or any(isinstance(x, discord.ui.Button) and x.custom_id == VERIFY_START
-                                         and x.style != discord.ButtonStyle.secondary for x in layout.walk_children()):
+                                         and (x.style != discord.ButtonStyle.secondary or x.label != "Verify with Monolith") for x in layout.walk_children()):
                 msg = await msg.edit(view=verify_panel(), attachments=art_files(VERIFY_BANNER, FOOTER))
                 layout = discord.ui.LayoutView.from_message(msg, timeout=None)
                 logging.info("Updated verification panel, More Info removed: %s",
@@ -1577,7 +1567,7 @@ def review_view(member, form, account, review_id):
         roblox = (f"[{clean(account['name'])}](https://www.roblox.com/users/{uid}/profile) "
                   f"({uid}) \u00b7 Display name: {clean(account['displayName'])}")
     else:
-        roblox = "No confirmed Dock profile available"
+        roblox = "No confirmed Monolith profile available"
     card = ui.Container(
         ui.TextDisplay(f"### Support Detection: {title}\nGreetings, {member.mention}. We matched your request to **{title}**. Review the details below, then continue if they're correct."),
         ui.Separator(),
@@ -1695,7 +1685,7 @@ async def on_interaction(i):
     if key == VERIFY_START:
         return await begin_verification(i)
     if key == VERIFY_INFO:
-        return await i.response.send_message("Enable direct messages from this server. Choose **Verify with Dock**, link your Roblox account through Dock, then confirm the username and profile in your DMs. Never share passwords or login codes. If the wrong profile appears, select **Not My Account**.", ephemeral=True)
+        return await i.response.send_message("Enable direct messages from this server. Choose **Verify with Monolith**, link your Roblox account through Monolith, then confirm the username and profile in your DMs. Never share passwords or login codes. If the wrong profile appears, select **Not My Account**.", ephemeral=True)
     if key.startswith("flreview:"):
         return await submit_review(i, key)
     if key.startswith(PING_PREFIX):
