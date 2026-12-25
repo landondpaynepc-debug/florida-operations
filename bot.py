@@ -14,7 +14,8 @@ from discord.ext import commands
 
 intents = discord.Intents.default()
 intents.message_content = True
-bot = commands.Bot(command_prefix="!", intents=intents, help_command=None,
+intents.members = True
+bot = commands.Bot(command_prefix="!", chunk_guild_at_startup=False, intents=intents, help_command=None,
                    allowed_mentions=discord.AllowedMentions.none())
 STAFF_ID = 1584366487324336138
 CATEGORY_ID = 1584353446163648602
@@ -32,16 +33,9 @@ async def get(session, url, **params):
         r.raise_for_status()
         return await r.json()
 
-async def lookup(name):
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as s:
-        async with s.post("https://users.roblox.com/v1/usernames/users",
-                          json={"usernames":[name],"excludeBannedUsers":False}) as r:
-            r.raise_for_status()
-            matches = (await r.json())["data"]
-        if not matches:
-            return None
-        uid = matches[0]["id"]
-        user = await get(s, f"users.roblox.com/v1/users/{uid}")
+async def account_details(user):
+    uid = user["id"]
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as s:
         extra = await asyncio.gather(
             get(s,"thumbnails.roblox.com/v1/users/avatar-headshot",
                 userIds=uid,size="150x150",format="Png"),
@@ -54,7 +48,7 @@ def clean(value):
 
 def profile(name, result):
     if not result:
-        return discord.ui.TextDisplay(f"**Roblox**  {clean(name)}\n-# Profile lookup unavailable")
+        return discord.ui.TextDisplay("**Roblox**  No confirmed Dock profile available")
     user, extra = result
     uid = user["id"]
     joined = int(datetime.fromisoformat(user["created"].replace("Z","+00:00")).timestamp())
@@ -66,7 +60,7 @@ def profile(name, result):
         text += "\n**Account banned**"
     if user.get("description"):
         text += "\n-# " + clean(user["description"]).replace("\n"," ")[:300]
-    text += "\n-# Account ownership unverified"
+    text += "\n-# Account linked through Dock"
     if isinstance(extra[0],dict) and extra[0].get("data"):
         url = extra[0]["data"][0].get("imageUrl")
         if url:
@@ -418,6 +412,9 @@ class CloseTicket(discord.ui.Modal, title="Save Transcript & Delete Ticket"):
 
 @bot.event
 async def on_message(message):
+    if (message.guild and not bot.intents.members and message.type == discord.MessageType.new_member
+            and isinstance(message.author, discord.Member)):
+        return await welcome_member(message.author)
     if message.author.bot or not message.guild:
         return
     ctx = await bot.get_context(message)
@@ -1051,14 +1048,297 @@ async def panel_error(ctx,error):
     logging.error("Panel failure: %s",error)
     await ctx.send("Could not post the panel. Check my channel and attachment permissions.")
 
+class LinkUnavailable(Exception):
+    pass
+
+
+def dock_app(guild):
+    # Only trust an installed bot integration, never the member's display name.
+    ids = [role.tags.bot_id for role in guild.roles if role.is_bot_managed()
+           and role.name.casefold() == "dock"]
+    return ids[0] if len(ids) == 1 else None
+
+
+async def linked_account(guild, user_id):
+    # Discord-only fallback for servers where Dock already manages verification.
+    # A role or a self-edited nickname alone is not ownership evidence.
+    app_id = dock_app(guild)
+    if not app_id or not guild.me.guild_permissions.view_audit_log:
+        return None
+    member = guild.get_member(user_id) or await guild.fetch_member(user_id)
+    if not member.get_role(VERIFIED_ID) or not member.nick:
+        return None
+    async for event in guild.audit_logs(limit=100, action=discord.AuditLogAction.member_update):
+        if getattr(event.target, "id", None) != user_id or not hasattr(event.after, "nick"):
+            continue
+        if event.user_id != app_id or event.after.nick != member.nick:
+            return None
+        name = member.nick.rsplit("|", 1)[-1].strip()
+        if not re.fullmatch(r"[A-Za-z0-9_]{3,20}", name):
+            return None
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6)) as s:
+            async with s.post("https://users.roblox.com/v1/usernames/users",
+                              json={"usernames":[name], "excludeBannedUsers":False}) as resp:
+                resp.raise_for_status()
+                results = (await resp.json())["data"]
+            if not results or results[0]["name"].casefold() != name.casefold():
+                return None
+            return await get(s, "users.roblox.com/v1/users/" + str(int(results[0]["id"])))
+    return None
+
+
+async def send_link_instructions(guild, member):
+    view = discord.ui.View(timeout=None)
+    view.add_item(discord.ui.Button(label="Check Again", style=discord.ButtonStyle.primary,
+        custom_id=f"flverify:retry:{guild.id}:{member.id}:0"))
+    await member.send(f"**{clean(guild.name)} | Verification**\nI couldn't confirm a linked Roblox account. Complete verification with Dock in the server, then select **Check Again**. If Dock isn't available, open an Assistance ticket. Never send a password, cookie or login code.", view=view)
+
+
+VERIFY_BANNER = "https://images-ext-1.discordapp.net/external/yQ8Yft-v_tAz82t4ss6RWsFv7Uq8Zf0i1BYJkGTveL4/https/config.monolithtech.cc/api/public/banners/ef3cab21a11a4af4/926f93ab02ee7088732cd2315027fb23733449a0bd36918c3b51366835ab6cef.png?format=webp&quality=lossless"
+UNVERIFIED_ID = 1478933852314402887
+VERIFIED_ID = 1584350040267161661
+VERIFY_START = "flverify:start"
+VERIFY_INFO = "flverify:info"
+verifying = set()
+
+
+def verify_panel():
+    ui = discord.ui
+    view = ui.LayoutView(timeout=None)
+    view.add_item(ui.Container(
+        ui.MediaGallery().add_item(media=art_url(VERIFY_BANNER)),
+        ui.TextDisplay(dashboard_heading("Verify with Dock")),
+        ui.TextDisplay("Connect your Roblox account to Florida State Roleplay. Select **Verify with Dock** and check your DMs to confirm your account. Your server nickname will be set to your Roblox username."),
+        ui.ActionRow(
+            ui.Button(label="Verify with Dock", style=discord.ButtonStyle.primary, custom_id=VERIFY_START),
+            ui.Button(label="More Info", style=discord.ButtonStyle.secondary, custom_id=VERIFY_INFO)),
+        footer()))
+    return view
+
+
+@bot.command()
+@commands.guild_only()
+@commands.has_guild_permissions(administrator=True)
+async def verify(ctx):
+    if not ctx.guild.get_role(VERIFIED_ID) or not ctx.guild.get_role(UNVERIFIED_ID):
+        return await ctx.send("Check the Verified and Unverified roles for this server.", delete_after=10)
+    async with panel_lock:
+        view = verify_panel()
+        if ctx.channel.permissions_for(ctx.me).read_message_history:
+            async for msg in ctx.channel.history(limit=100):
+                if msg.author.id != ctx.me.id:
+                    continue
+                layout = discord.ui.LayoutView.from_message(msg, timeout=None)
+                if any(getattr(x, "custom_id", None) == VERIFY_START for x in layout.walk_children()):
+                    await msg.edit(view=view, attachments=art_files(VERIFY_BANNER, FOOTER))
+                    return
+        await ctx.send(view=view, files=art_files(VERIFY_BANNER, FOOTER), nonce=str(ctx.message.id))
+
+
+@verify.error
+async def verify_error(ctx, error):
+    if isinstance(error, commands.MissingPermissions):
+        return await ctx.send("Only administrators can post the verification panel.", delete_after=6)
+    logging.error("Verification panel failed: %s", type(error).__name__)
+    await ctx.send("Check View Channel, Send Messages, Embed Links and Attach Files.", delete_after=10)
+
+
+def confirmation_view(guild, owner, account):
+    ui = discord.ui
+    view = ui.LayoutView(timeout=None)
+    key = f"{guild.id}:{owner}:{account['id']}"
+    linked = f"[{clean(account['displayName'])} (@{clean(account['name'])})](https://www.roblox.com/users/{account['id']}/profile)"
+    view.add_item(ui.Container(
+        ui.TextDisplay(dashboard_heading("Confirm your Roblox account")),
+        ui.TextDisplay(f"**{clean(guild.name)}**\n{linked} \u00b7 {account['id']}\n\nConfirm only if this is your account. Your server nickname will become **{clean(account['name'])}**. We will never ask for your password or login codes."),
+        ui.ActionRow(
+            ui.Button(label="Confirm Account", style=discord.ButtonStyle.success, custom_id=f"flverify:confirm:{key}"),
+            ui.Button(label="Not My Account", style=discord.ButtonStyle.secondary, custom_id=f"flverify:cancel:{key}")),
+    ))
+    return view
+
+
+async def begin_verification(i):
+    if not i.guild or not i.guild.get_role(VERIFIED_ID):
+        return await i.response.send_message("Use this panel in Florida State Roleplay.", ephemeral=True)
+    if i.user.id in verifying:
+        return await i.response.send_message("Your verification request is already in progress.", ephemeral=True)
+    verifying.add(i.user.id)
+    try:
+        await i.response.send_message("Check your direct messages from Florida Operations for the next step.", ephemeral=True)
+        account = await linked_account(i.guild, i.user.id)
+        if account:
+            await i.user.send(view=confirmation_view(i.guild, i.user.id, account))
+        else:
+            await send_link_instructions(i.guild, i.user)
+    except discord.Forbidden:
+        await status_update(i, "I couldn't send you a DM. Allow direct messages from this server and try again.")
+    except (LinkUnavailable, discord.HTTPException, aiohttp.ClientError, TimeoutError, ValueError, KeyError) as exc:
+        logging.warning("Verification unavailable: %s", type(exc).__name__)
+        await status_update(i, "I couldn't check your Dock account. Please try again or open an Assistance ticket.")
+    finally:
+        verifying.discard(i.user.id)
+
+
+async def apply_verified(member, account):
+    guild = member.guild
+    verified, unverified = guild.get_role(VERIFIED_ID), guild.get_role(UNVERIFIED_ID)
+    if not (verified and unverified and guild.me.guild_permissions.manage_roles
+            and verified.is_assignable() and unverified.is_assignable()):
+        return "Staff need to check Manage Roles and the bot's role position. Please try again once that is fixed."
+    if not member.get_role(VERIFIED_ID):
+        await member.add_roles(verified, reason="Confirmed Dock account in DM")
+    if member.get_role(UNVERIFIED_ID):
+        await member.remove_roles(unverified, reason="Confirmed Dock account in DM")
+    if member.nick != account["name"]:
+        try:
+            await member.edit(nick=account["name"], reason="Sync confirmed Roblox username")
+        except discord.HTTPException:
+            return "Your account is verified. Discord prevented the nickname change. Ask staff to check Manage Nicknames and role order."
+    return f"You're verified in **{clean(guild.name)}** as **{clean(account['name'])}**."
+
+
+async def confirm_verification(i, key):
+    parts = key.split(":")
+    if (i.guild or len(parts) != 5 or parts[3] != str(i.user.id)
+            or not parts[2].isdigit() or parts[1] not in ("confirm", "cancel", "retry")):
+        return await i.response.send_message("Please start verification again in the server.", ephemeral=True)
+    guild = bot.get_guild(int(parts[2]))
+    if not guild or (discord.utils.utcnow() - i.message.created_at).total_seconds() > 900:
+        return await i.response.send_message("This request expired. Start again from the verification panel.")
+    if parts[1] == "cancel":
+        result = discord.ui.LayoutView(timeout=None)
+        result.add_item(discord.ui.TextDisplay("No changes made. Check your linked account in Dock before starting again."))
+        return await i.response.edit_message(view=result)
+    if i.user.id in verifying:
+        return await i.response.send_message("Your request is already in progress.")
+    verifying.add(i.user.id)
+    try:
+        await i.response.defer()
+        account = await linked_account(guild, i.user.id)
+        if not account:
+            return await send_link_instructions(guild, i.user)
+        if parts[1] == "retry" or str(account["id"]) != parts[4]:
+            return await i.message.edit(view=confirmation_view(guild, i.user.id, account))
+        member = await guild.fetch_member(i.user.id)
+        text = await apply_verified(member, account)
+        result = discord.ui.LayoutView(timeout=None)
+        result.add_item(discord.ui.Container(discord.ui.TextDisplay(text)))
+        await i.message.edit(view=result)
+    except (LinkUnavailable, discord.HTTPException, aiohttp.ClientError, TimeoutError, ValueError, KeyError) as exc:
+        logging.warning("Account confirmation failed: %s", type(exc).__name__)
+        await i.user.send("Verification could not finish. Try again or contact staff through Assistance.")
+    finally:
+        verifying.discard(i.user.id)
+
+
+WELCOME_CHANNEL = 1584334875987804291
+WELCOME_LINES = (
+    "Welcome to **Florida State Roleplay**, {who}! You're member **#{count}**.",
+    "{who} just arrived in **Florida State Roleplay**! We're now **{count}** members strong.",
+    "Say hello to {who}, the newest member of **Florida State Roleplay**! You're **#{count}**.",
+    "Glad you're here, {who}! **Florida State Roleplay** just reached **{count}** members.",
+    "Make room for {who} on the Florida coast! **Florida State Roleplay** now has **{count}** members.",
+    "Give {who} a warm Florida welcome! You're member **#{count}** in **Florida State Roleplay**.",
+    "The Sunshine State welcomes {who}! Our **Florida State Roleplay** community is now **{count}** strong.",
+    "See you on patrol or around town, {who}! You're member **#{count}** of **Florida State Roleplay**.",
+    "{who} just rolled into **Florida State Roleplay**. That brings our community to **{count}** members!",
+    "Welcome aboard, {who}! You're the latest of **{count}** members to join **Florida State Roleplay**.",
+)
+welcome_number = 0
+
+
+def verification_channel(guild):
+    return next((c for c in guild.text_channels if re.sub("[^a-z]", "", c.name.lower())
+                 in ("verify", "verification")), None)
+
+
+async def welcome_member(member):
+    global welcome_number
+    channel = member.guild.get_channel(WELCOME_CHANNEL)
+    if member.bot or channel is None:
+        return
+    verification = verification_channel(member.guild)
+    link = verification.mention if verification else "the verification panel"
+    if member.guild.member_count:
+        line = WELCOME_LINES[welcome_number % len(WELCOME_LINES)]
+        welcome_number += 1
+        text = line.format(who=member.mention, count=f"{member.guild.member_count:,}")
+    else:
+        text = f"Welcome to **Florida State Roleplay**, {member.mention}!"
+    wave = icons.get("wave") or "\U0001f44b"
+    joined = int(member.joined_at.timestamp()) if member.joined_at else int(discord.utils.utcnow().timestamp())
+    try:
+        msg = await channel.send(f"{wave} {text}\n-# Can't chat yet? Verify in {link} to get started.",
+            allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=[member], replied_user=False),
+            nonce=f"w{(member.id << 32) + joined:x}"[-25:])
+        await msg.add_reaction("\U0001f44b")
+    except discord.HTTPException as exc:
+        logging.warning("Welcome or reaction failed: %s", exc.status)
+
+
+@bot.event
+async def on_member_join(member):
+    await welcome_member(member)
+
+
+reviews = {}
+
+
+def review_view(member, form, account, review_id):
+    ui = discord.ui
+    title = "General Support" if form.kind == "question" else form.title
+    if account:
+        uid = account["id"]
+        roblox = (f"[{clean(account['name'])}](https://www.roblox.com/users/{uid}/profile) "
+                  f"({uid}) \u00b7 Display name: {clean(account['displayName'])}")
+    else:
+        roblox = "No confirmed Dock profile available"
+    card = ui.Container(
+        ui.TextDisplay(f"### Support Detection: {title}\nGreetings, {member.mention}. We matched your request to **{title}**. Review the details below, then continue if they're correct."),
+        ui.Separator(),
+        ui.TextDisplay(f"**User Information**\n- **Discord User:** {member.mention} ({member.id})\n- **Roblox User:** {roblox}"),
+    )
+    reason_index = {"question": 0, "report": 1, "appeal": 2, "purchase": 3}[form.kind]
+    for n, (label, field) in enumerate(form.answers):
+        if field.value.strip():
+            heading = "Ticket Reason" if n == reason_index else label
+            card.add_item(ui.TextDisplay(f"**{heading}**\n{clean(field.value)}"))
+    card.add_item(ui.Separator())
+    card.add_item(ui.ActionRow(ui.Button(label="Create Ticket", style=discord.ButtonStyle.primary,
+                                         custom_id=f"flreview:{review_id}")))
+    card.add_item(footer())
+    view = ui.LayoutView(timeout=None)
+    view.add_item(card)
+    return view
+
+
+async def submit_review(i, key):
+    review_id = key.partition(":")[2]
+    record = reviews.get(review_id)
+    pair = (i.guild.id, i.user.id)
+    if not record or record[0] != pair:
+        return await i.response.send_message("This review has expired or was already used. Open a new form if you still need help.", ephemeral=True)
+    if pair in pending:
+        return await i.response.send_message("Your ticket is already being created.", ephemeral=True)
+    pending.add(pair)
+    try:
+        await i.response.send_message("Request confirmed. Look for your private channel in the Tickets category.", ephemeral=True)
+        reviews.pop(review_id, None)
+        await record[1].open(i, record[2])
+    except (discord.HTTPException, aiohttp.ClientError, TimeoutError, ValueError, KeyError) as exc:
+        logging.warning("Ticket creation failed: %s", type(exc).__name__)
+        await status_update(i, "I couldn't create the ticket. Check with a server administrator.")
+    finally:
+        pending.discard(pair)
+
+
 class Request(discord.ui.Modal):
     def __init__(self, staff, category, panel, kind="question"):
         title, questions = FORMS[kind]
         super().__init__(title=title, timeout=600)
         self.staff, self.category, self.panel = staff, category, panel
         self.kind = kind
-        self.username = discord.ui.TextInput(label="What's your Roblox username?", max_length=20, min_length=3)
-        self.add_item(self.username)
         self.answers = []
         for label, limit, required in questions:
             field = discord.ui.TextInput(
@@ -1068,18 +1348,21 @@ class Request(discord.ui.Modal):
             self.add_item(field)
             self.answers.append((label, field))
 
-    async def on_submit(self,i):
-        await i.response.send_message("Request received. Look for your private channel in the Tickets category.", ephemeral=True)
-        key = (i.guild.id,i.user.id)
-        if key in pending:
-            return await status_update(i, "Your request is already being processed.")
-        pending.add(key)
+    async def on_submit(self, i):
+        if any(field.required and not field.value.strip() for _, field in self.answers):
+            return await i.response.send_message("Complete all required answers. Please try again.", ephemeral=True)
         try:
-            await self.open(i)
-        finally:
-            pending.discard(key)
+            account = await asyncio.wait_for(linked_account(i.guild, i.user.id), timeout=1.9)
+        except (LinkUnavailable, aiohttp.ClientError, TimeoutError, KeyError, ValueError, discord.HTTPException):
+            account = None
+        review_id = str(i.id)
+        reviews[review_id] = ((i.guild.id, i.user.id), self, account)
+        asyncio.get_running_loop().call_later(600, reviews.pop, review_id, None)
+        await i.response.send_message(view=review_view(i.user, self, account, review_id),
+                                      files=art_files(FOOTER), ephemeral=True,
+                                      allowed_mentions=discord.AllowedMentions.none())
 
-    async def open(self,i):
+    async def open(self, i, account):
         g = i.guild
         async def send(text):
             await status_update(i, text)
@@ -1090,15 +1373,8 @@ class Request(discord.ui.Modal):
         for ch in g.text_channels:
             if (ch.topic or "").startswith(topic):
                 return await send(f"You already have a ticket in {ch.mention}.")
-        name = self.username.value.strip().lstrip("@")
-        if not name or any(field.required and not field.value.strip() for _, field in self.answers):
-            return await send("Complete all required answers. Please try again.")
-        try:
-            result = await lookup(name)
-            if result is None:
-                return await send("Username not found. Try again with your Roblox username instead of your display name.")
-        except (aiohttp.ClientError,TimeoutError,ValueError,KeyError):
-            result = None
+        name = account["name"] if account else ""
+        result = await account_details(account) if account else None
         image = await get_banner(self.panel.channel)
         files = art_files(FOOTER)
         banner = BANNER_URL
@@ -1125,9 +1401,19 @@ class Request(discord.ui.Modal):
 
 @bot.event
 async def on_interaction(i):
-    if i.type != discord.InteractionType.component or not i.guild or i.message.author.id != bot.user.id:
+    if i.type != discord.InteractionType.component or not i.message or i.message.author.id != bot.user.id:
         return
     key = i.data.get("custom_id","")
+    if key.startswith(("flverify:confirm:", "flverify:cancel:", "flverify:retry:")):
+        return await confirm_verification(i, key)
+    if not i.guild:
+        return
+    if key == VERIFY_START:
+        return await begin_verification(i)
+    if key == VERIFY_INFO:
+        return await i.response.send_message("Enable direct messages from this server. Choose **Verify with Dock**, link your Roblox account through Dock, then confirm the username and profile in your DMs. Never share passwords or login codes. If the wrong profile appears, select **Not My Account**.", ephemeral=True)
+    if key.startswith("flreview:"):
+        return await submit_review(i, key)
     if key.startswith(PING_PREFIX):
         return await change_notification(i, key)
     if key == DASH_MENU:
@@ -1165,6 +1451,13 @@ async def on_ready():
     logging.info("Dashboard emoji available in bot cache: %s", bool(logo and logo.is_usable()))
     category = bot.get_channel(CATEGORY_ID)
     if category:
+        g = category.guild
+        for rid in (VERIFIED_ID, UNVERIFIED_ID):
+            role = g.get_role(rid)
+            logging.info("Verification role %s available: %s, manageable: %s", rid, bool(role), bool(role and role.is_assignable() and g.me.guild_permissions.manage_roles))
+        room = g.get_channel(WELCOME_CHANNEL)
+        logging.info("Welcome channel writable: %s, verification channel: %s, join events: %s, nicknames: %s", bool(room and room.permissions_for(g.me).send_messages), bool(verification_channel(g)), bot.intents.members, g.me.guild_permissions.manage_nicknames)
+        logging.info("Dock bot integration: %s, audit access: %s, key present: %s", dock_app(g), g.me.guild_permissions.view_audit_log, bool(os.getenv("DOCK_API")))
         match_icons(category.guild)
         dest = log_channel(category.guild)
         logging.info("Transcript destination ready: %s", bool(dest))
@@ -1172,7 +1465,7 @@ async def on_ready():
             logging.info("Transcript visible to everyone: %s", dest.permissions_for(dest.guild.default_role).view_channel)
         else:
             logging.warning("Transcript channel cached: %s", bool(bot.get_channel(TRANSCRIPT_CHANNEL)))
-    await asyncio.gather(get_banner(), load_notifications(), load_artwork("ticket-footer", FOOTER),
+    await asyncio.gather(get_banner(), load_notifications(), load_artwork("verification", VERIFY_BANNER), load_artwork("ticket-footer", FOOTER),
                          load_artwork("transcript-banner", TRANSCRIPT_TOP),
                          load_artwork("dashboard", DASHBOARD_TOP),
                          load_artwork("discord-regulations", REGULATIONS_TOP))
@@ -1215,7 +1508,13 @@ async def main():
         asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, lambda: asyncio.create_task(bot.close()))
     try:
         async with bot:
-            await bot.start(token)
+            await bot.login(token)
+            flags = bot.application.flags
+            if not (flags.gateway_guild_members or flags.gateway_guild_members_limited):
+                # Keep commands online if the privileged intent has not been enabled.
+                bot._connection._intents.members = False
+                logging.warning("Server Members Intent is off. Using Discord system join messages only.")
+            await bot.connect()
     finally:
         await runner.cleanup()
 
