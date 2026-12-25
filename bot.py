@@ -201,7 +201,7 @@ def assistance_view(url="attachment://" + BANNER_NAME):
         ui.MediaGallery().add_item(media=url),
         ui.Separator(),
         ui.TextDisplay("**How can we assist you?**\nHave a question or need help with a server issue? Open a private ticket with the Florida State Roleplay staff team."),
-        row("Assistance", "Select the book icon and enter your Roblox username and a brief description of your concern.", "\U0001f4d6", "open"),
+        row("Assistance", "Select the mailbox icon and enter your Roblox username and a brief description of your concern.", "<:whitemailbox:1585424067714883594>", "open"),
         ui.TextDisplay("-# Closing a ticket permanently deletes the channel and its messages.")
     )
     view = ui.LayoutView(timeout=None)
@@ -290,7 +290,7 @@ async def on_interaction(i):
         return
     _,action,rid,target = key.split(":")
     if action == "high":
-        return await i.response.send_message("Please use the book icon to open an Assistance ticket.", ephemeral=True)
+        return await i.response.send_message("Please use the mailbox icon to open an Assistance ticket.", ephemeral=True)
     if action == "open":
         return await i.response.send_modal(Request(STAFF_ID,CATEGORY_ID,i.message))
     if not (i.user.guild_permissions.administrator or i.user.get_role(int(rid))):
