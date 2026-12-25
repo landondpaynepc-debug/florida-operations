@@ -1182,7 +1182,7 @@ def link_panel(guild, owner, url, status=None):
         ui.ActionRow(
             ui.Button(label="Open Monolith Panel", url=url),
             ui.Button(label="Check Status", style=discord.ButtonStyle.secondary,
-                      custom_id=f"flverify:retry:{guild.id}:{owner}:0")),
+                      custom_id=f"flmono:retry:{guild.id}:{owner}:0")),
         ui.TextDisplay("-# I'll check for 15 minutes. Keep your link private. Never send anyone your password or sign-in codes."),
         footer()))
     return view
@@ -1190,8 +1190,10 @@ def link_panel(guild, owner, url, status=None):
 
 async def send_link_instructions(guild, member):
     url = await monolith_panel_url(guild)
-    return await member.send(view=link_panel(guild, member.id, url), files=art_files(VERIFY_BANNER, FOOTER),
-                             allowed_mentions=discord.AllowedMentions.none())
+    dm = await member.send(view=link_panel(guild, member.id, url), files=art_files(VERIFY_BANNER, FOOTER),
+                           allowed_mentions=discord.AllowedMentions.none())
+    logging.info("Sent Monolith verification card with official panel link")
+    return dm
 
 
 async def send_confirmation(guild, member, account, original):
@@ -1209,7 +1211,8 @@ async def send_confirmation(guild, member, account, original):
 
 async def wait_for_monolith(guild, member, original, wake):
     pair = (guild.id, member.id)
-    end = asyncio.get_running_loop().time() + VERIFY_WINDOW
+    age = max(0, (discord.utils.utcnow() - original.created_at).total_seconds())
+    end = asyncio.get_running_loop().time() + max(0, VERIFY_WINDOW - age)
     delay = 1
     try:
         while not bot.is_closed():
@@ -1274,7 +1277,8 @@ async def on_audit_log_entry_create(entry):
 VERIFY_BANNER = "https://images-ext-1.discordapp.net/external/yQ8Yft-v_tAz82t4ss6RWsFv7Uq8Zf0i1BYJkGTveL4/https/config.monolithtech.cc/api/public/banners/ef3cab21a11a4af4/926f93ab02ee7088732cd2315027fb23733449a0bd36918c3b51366835ab6cef.png?format=webp&quality=lossless"
 UNVERIFIED_ID = 1478933852314402887
 VERIFIED_ID = 1584350040267161661
-VERIFY_START = "flverify:start"
+VERIFY_START = "flmono:start"
+VERIFY_START_IDS = {VERIFY_START, "flverify:start"}
 VERIFY_INFO = "flverify:info"
 verifying = set()
 
@@ -1305,7 +1309,7 @@ async def verify(ctx):
                 if msg.author.id != ctx.me.id:
                     continue
                 layout = discord.ui.LayoutView.from_message(msg, timeout=None)
-                if any(getattr(x, "custom_id", None) == VERIFY_START for x in layout.walk_children()):
+                if any(getattr(x, "custom_id", None) in VERIFY_START_IDS for x in layout.walk_children()):
                     await msg.edit(view=view, attachments=art_files(VERIFY_BANNER, FOOTER))
                     return
         await ctx.send(view=view, files=art_files(VERIFY_BANNER, FOOTER), nonce=str(ctx.message.id))
@@ -1329,8 +1333,8 @@ def confirmation_view(guild, owner, account):
         ui.TextDisplay(dashboard_heading("Confirm your Roblox account")),
         ui.TextDisplay(f"**{clean(guild.name)}**\n{linked} \u00b7 {account['id']}\n\nConfirm only if this is your account. Your server nickname will become **{clean(account['name'])}**. We will never ask for your password or login codes."),
         ui.ActionRow(
-            ui.Button(label="Confirm Account", style=discord.ButtonStyle.secondary, custom_id=f"flverify:confirm:{key}"),
-            ui.Button(label="Not My Account", style=discord.ButtonStyle.secondary, custom_id=f"flverify:cancel:{key}")),
+            ui.Button(label="Confirm Account", style=discord.ButtonStyle.secondary, custom_id=f"flmono:confirm:{key}"),
+            ui.Button(label="Not My Account", style=discord.ButtonStyle.secondary, custom_id=f"flmono:cancel:{key}")),
         footer(),
     ))
     return view
@@ -1406,10 +1410,13 @@ async def confirm_verification(i, key):
             or not parts[2].isdigit() or parts[1] not in ("confirm", "cancel", "retry")):
         return await i.response.send_message("Please start verification again in the server.", ephemeral=True)
     guild = bot.get_guild(int(parts[2]))
-    if not guild or (discord.utils.utcnow() - i.message.created_at).total_seconds() > 900:
+    # A legacy link card can be refreshed at any age. It never authorizes an account.
+    migration = parts[0] == "flverify" and parts[1] == "retry"
+    expired = (discord.utils.utcnow() - i.message.created_at).total_seconds() > VERIFY_WINDOW
+    if not guild or (expired and not migration):
         return await i.response.send_message("This request expired. Start again from the verification panel.")
     job = verification_jobs.get((guild.id, i.user.id))
-    if parts[1] == "retry" and job and job[2] != i.message.id:
+    if parts[1] == "retry" and job and job[2] != i.message.id and not migration:
         return await i.response.send_message("Use your most recent verification link.")
     if parts[1] == "cancel":
         result = discord.ui.LayoutView(timeout=None)
@@ -1425,6 +1432,21 @@ async def confirm_verification(i, key):
             # During a rolling deployment only the worker that acknowledged
             # the interaction should continue. A stale click is not a failed link.
             logging.warning("Verification interaction acknowledgement failed (Discord code %s)", exc.code)
+            return
+        if migration:
+            url = await monolith_panel_url(guild)
+            if expired or (job and job[2] != i.message.id):
+                retired = discord.ui.LayoutView(timeout=None)
+                retired.add_item(discord.ui.TextDisplay("This verification link was replaced. Use the latest Monolith message below."))
+                if not job:
+                    latest = await send_link_instructions(guild, i.user)
+                    start_monolith_watch(guild, i.user, latest)
+                await i.message.edit(view=retired, attachments=[])
+                return
+            current = await i.message.edit(view=link_panel(guild, i.user.id, url),
+                                           attachments=art_files(VERIFY_BANNER, FOOTER))
+            start_monolith_watch(guild, i.user, current)
+            logging.info("Upgraded legacy verification DM to Monolith")
             return
         account = await linked_account(guild, i.user.id)
         if not account:
@@ -1480,9 +1502,9 @@ async def refresh_verify_panel(guild):
                 continue
             layout = discord.ui.LayoutView.from_message(msg, timeout=None)
             ids = {getattr(x, "custom_id", None) for x in layout.walk_children()}
-            if VERIFY_START not in ids:
+            if not ids.intersection(VERIFY_START_IDS):
                 continue
-            if VERIFY_INFO in ids or any(isinstance(x, discord.ui.Button) and x.custom_id == VERIFY_START
+            if VERIFY_START not in ids or VERIFY_INFO in ids or any(isinstance(x, discord.ui.Button) and x.custom_id == VERIFY_START
                                          and (x.style != discord.ButtonStyle.secondary or x.label != "Verify with Monolith") for x in layout.walk_children()):
                 msg = await msg.edit(view=verify_panel(), attachments=art_files(VERIFY_BANNER, FOOTER))
                 layout = discord.ui.LayoutView.from_message(msg, timeout=None)
@@ -1678,12 +1700,19 @@ async def on_interaction(i):
     if i.type != discord.InteractionType.component or not i.message or i.message.author.id != bot.user.id:
         return
     key = i.data.get("custom_id","")
-    if key.startswith(("flverify:confirm:", "flverify:cancel:", "flverify:retry:")):
+    if key.startswith(("flmono:confirm:", "flmono:cancel:", "flmono:retry:",
+                       "flverify:confirm:", "flverify:cancel:", "flverify:retry:")):
         return await confirm_verification(i, key)
     if not i.guild:
         return
-    if key == VERIFY_START:
-        return await begin_verification(i)
+    if key in VERIFY_START_IDS:
+        await begin_verification(i)
+        if key != VERIFY_START:
+            try:
+                await i.message.edit(view=verify_panel(), attachments=art_files(VERIFY_BANNER, FOOTER))
+            except discord.HTTPException as exc:
+                logging.warning("Legacy verification post refresh failed: %s", exc.status)
+        return
     if key == VERIFY_INFO:
         return await i.response.send_message("Enable direct messages from this server. Choose **Verify with Monolith**, link your Roblox account through Monolith, then confirm the username and profile in your DMs. Never share passwords or login codes. If the wrong profile appears, select **Not My Account**.", ephemeral=True)
     if key.startswith("flreview:"):
