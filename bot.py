@@ -1,4 +1,5 @@
 import html
+from urllib.parse import urlsplit, unquote
 import re
 import signal
 import io
@@ -94,7 +95,7 @@ def ticket_view(ch, member, role, name, result, title, answers, banner):
             card.add_item(answer(label, value))
     card.add_item(ui.Separator())
     card.add_item(profile(name, result))
-    card.add_item(ui.TextDisplay("-# Staff save a transcript when this ticket closes."))
+    card.add_item(ui.TextDisplay("-# When this ticket closes, staff save a transcript and the bot sends you a copy by DM."))
     card.add_item(ui.ActionRow(
         ui.Button(label="Claim",style=discord.ButtonStyle.success,custom_id="fsrp:claim:"+key),
         ui.Button(label="Close",style=discord.ButtonStyle.danger,custom_id="fsrp:close:"+key)))
@@ -104,24 +105,35 @@ def ticket_view(ch, member, role, name, result, title, answers, banner):
     return view
 
 
+async def status_update(i, text):
+    # The initial response is already visible. Never issue a second follow-up
+    # or repeat a completed ticket action if Discord throttles an edit.
+    try:
+        await i.edit_original_response(content=text, allowed_mentions=discord.AllowedMentions.none())
+    except (discord.HTTPException, aiohttp.ClientError, TimeoutError) as exc:
+        logging.warning("Status edit unavailable for %s: %s", i.id, getattr(exc, "status", type(exc).__name__))
+        return False
+    return True
+
+
 claim_lock = asyncio.Lock()
 
 
 async def claim(i):
-    await i.response.defer(ephemeral=True, thinking=True)
+    await i.response.send_message("Claim requested. The ticket card shows the assigned staff member.", ephemeral=True)
     async with claim_lock:
         message = await i.channel.fetch_message(i.message.id)
         view = discord.ui.LayoutView.from_message(message, timeout=None)
         control = next((item for item in view.walk_children()
                         if getattr(item,"custom_id",None) == i.data["custom_id"]), None)
         if not control or control.disabled:
-            return await i.followup.send("A staff member already claimed this ticket.")
+            return await status_update(i, "A staff member already claimed this ticket.")
         control.disabled = True
         control.label = "Claimed"
         header = view.children[0].children[1]
         header.content = header.content.split("\n")[0] + f"\n**Claimed by**  {i.user.mention}"
         await message.edit(view=view, allowed_mentions=discord.AllowedMentions.none())
-        await i.followup.send("You claimed this ticket.")
+        await status_update(i, "You claimed this ticket.")
 
 
 TRANSCRIPT_CHANNEL = 1537425707049685006
@@ -268,6 +280,54 @@ def log_channel(guild):
     return channel
 
 
+def file_components(message):
+    for component in message.components:
+        if isinstance(component, discord.FileComponent):
+            yield component
+        for item in getattr(component, "children", ()):
+            if isinstance(item, discord.FileComponent):
+                yield item
+
+
+def has_transcript(message, filename, size):
+    if any(a.filename == filename and a.size == size for a in message.attachments):
+        return True
+    # Components V2 returns files inside the container, often with attachments=[].
+    for item in file_components(message):
+        url = urlsplit(item.media.url)
+        name = item.name or unquote(url.path.rsplit("/", 1)[-1]) or url.netloc
+        if name != filename or item.size not in (None, size):
+            continue
+        if item.media.attachment_id or url.scheme == "https" or item.size == size:
+            return True
+    return False
+
+
+async def deliver_copy(i, owner, destination, receipt, filename, data, view):
+    # Never use the moderator's interaction user or the Roblox input as the recipient.
+    try:
+        user = bot.get_user(int(owner)) or await bot.fetch_user(int(owner))
+        files = art_files(TRANSCRIPT_TOP, FOOTER)
+        files.append(discord.File(io.BytesIO(data), filename=filename))
+        sent = await user.send(view=view, files=files, nonce=f"dm-{i.id}",
+                               allowed_mentions=discord.AllowedMentions.none())
+        if not has_transcript(sent, filename, len(data)):
+            raise RuntimeError("Unconfirmed DM attachment")
+        logging.info("Ticket transcript delivered for channel %s", i.channel_id)
+        return
+    except Exception as exc:
+        logging.warning("Transcript DM unconfirmed for channel %s: %s", i.channel_id,
+                        getattr(exc, "code", type(exc).__name__))
+        note = ("The requester cannot receive DMs." if isinstance(exc, discord.Forbidden)
+                else "I couldn't confirm DM delivery.")
+    try:
+        await destination.send(f"**{filename}** \u00b7 {note} The staff copy is saved above.",
+                               reference=receipt.to_reference(fail_if_not_exists=False),
+                               allowed_mentions=discord.AllowedMentions.none())
+    except discord.HTTPException as exc:
+        logging.warning("Unable to post transcript DM notice: %s", exc.status)
+
+
 async def save_ticket(i, channel, state, destination, reason):
     owner, level, _ = state
     number = str(channel.id)[-6:]
@@ -299,9 +359,11 @@ async def save_ticket(i, channel, state, destination, reason):
     files.append(discord.File(io.BytesIO(data), filename=filename))
     receipt = await destination.send(view=view, files=files, allowed_mentions=discord.AllowedMentions.none(),
                                      nonce=str(i.id))
-    if not any(a.filename == filename and a.size == len(data) for a in receipt.attachments):
-        raise RuntimeError("Discord did not confirm the HTML attachment")
-    return last_id
+    if not has_transcript(receipt, filename, len(data)):
+        receipt = await destination.fetch_message(receipt.id)
+        if not has_transcript(receipt, filename, len(data)):
+            raise RuntimeError("Discord did not confirm the HTML attachment")
+    return last_id, receipt, filename, data, view
 
 
 class CloseTicket(discord.ui.Modal, title="Save Transcript & Delete Ticket"):
@@ -319,13 +381,17 @@ class CloseTicket(discord.ui.Modal, title="Save Transcript & Delete Ticket"):
             return await i.response.send_message("This ticket is already being archived.", ephemeral=True)
         closing.add(i.channel_id)
         try:
-            await i.response.defer(ephemeral=True, thinking=True)
+            await i.response.send_message(
+                "Close requested. The channel will be deleted only after the transcript is saved.",
+                ephemeral=True)
             await self.finish(i)
         finally:
             closing.discard(i.channel_id)
 
     async def finish(self, i):
-        reply = i.followup.send
+        async def reply(text):
+            if not await status_update(i, text):
+                await i.channel.send(text, allowed_mentions=discord.AllowedMentions.none())
         destination = log_channel(i.guild)
         if not destination or destination.id == i.channel_id:
             return await reply("Ticket kept open. Check the transcript channel and my View Channel, Send Messages, Attach Files and Embed Links permissions.")
@@ -337,7 +403,7 @@ class CloseTicket(discord.ui.Modal, title="Save Transcript & Delete Ticket"):
             perms = channel.permissions_for(i.guild.me)
             if not perms.read_message_history or not perms.manage_channels:
                 return await reply("Ticket kept open. I need Read Message History and Manage Channels.")
-            last = await save_ticket(i, channel, state, destination, self.reason.value.strip() or "No reason provided")
+            last, receipt, filename, data, view = await save_ticket(i, channel, state, destination, self.reason.value.strip() or "No reason provided")
         except Exception:
             logging.exception("Transcript not confirmed for %s", i.channel_id)
             return await reply("I couldn't confirm the transcript upload. The ticket is still open. Check the log channel before retrying.")
@@ -347,6 +413,7 @@ class CloseTicket(discord.ui.Modal, title="Save Transcript & Delete Ticket"):
             await channel.delete(reason=f"Transcript saved. Closed by {i.user.id}")
         except discord.HTTPException:
             return await reply("Transcript saved, but deletion failed. Check Manage Channels.")
+        await deliver_copy(i, state[0], destination, receipt, filename, data, view)
 
 
 @bot.event
@@ -665,10 +732,10 @@ class Request(discord.ui.Modal):
             self.answers.append((label, field))
 
     async def on_submit(self,i):
-        await i.response.defer(ephemeral=True,thinking=True)
+        await i.response.send_message("Request received. Look for your private channel in the Tickets category.", ephemeral=True)
         key = (i.guild.id,i.user.id)
         if key in pending:
-            return await i.followup.send("Your request is already being processed.")
+            return await status_update(i, "Your request is already being processed.")
         pending.add(key)
         try:
             await self.open(i)
@@ -677,7 +744,8 @@ class Request(discord.ui.Modal):
 
     async def open(self,i):
         g = i.guild
-        send = i.followup.send
+        async def send(text):
+            await status_update(i, text)
         role,cat = g.get_role(self.staff),g.get_channel(self.category)
         if not role or role.is_default() or not isinstance(cat,discord.CategoryChannel):
             return await send("Staff need to update this panel.")
@@ -716,7 +784,7 @@ class Request(discord.ui.Modal):
 
     async def on_error(self,i,error):
         logging.exception("Ticket creation failed")
-        await i.followup.send("Could not open the ticket. Ask an admin to check the panel banner and bot permissions.",ephemeral=True)
+        await status_update(i, "Could not open the ticket. Ask an admin to check the panel banner and bot permissions.")
 
 @bot.event
 async def on_interaction(i):
@@ -762,6 +830,21 @@ async def on_ready():
             logging.warning("Transcript channel cached: %s", bool(bot.get_channel(TRANSCRIPT_CHANNEL)))
     await asyncio.gather(get_banner(), load_artwork("ticket-footer", FOOTER),
                          load_artwork("transcript-banner", TRANSCRIPT_TOP))
+
+    if category and dest and dest.permissions_for(dest.guild.me).read_message_history:
+        # Check the representation returned by Discord without downloading transcript contents.
+        try:
+            async for msg in dest.history(limit=5):
+                if msg.author.id != bot.user.id:
+                    continue
+                for item in file_components(msg):
+                    if item.name and item.name.endswith(".html"):
+                        logging.info("Recent HTML card recognized: %s (attachment ID: %s)",
+                                     has_transcript(msg, item.name, item.size), bool(item.media.attachment_id))
+                        return
+        except discord.HTTPException as exc:
+            logging.warning("Transcript format check unavailable: %s", exc.status)
+
 
 async def health(request):
     return web.Response(text="ready" if bot.is_ready() else "starting",status=200 if bot.is_ready() else 503)
