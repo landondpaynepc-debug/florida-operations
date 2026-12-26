@@ -323,6 +323,8 @@ async def deliver_copy(i, owner, destination, receipt, filename, data, view):
                                allowed_mentions=discord.AllowedMentions.none())
         if not has_transcript(sent, filename, len(data)):
             raise RuntimeError("Unconfirmed DM attachment")
+        if cfg().primary:
+            log_transcript_art(sent, filename, len(data), "DM")
         logging.info("Ticket transcript delivered for channel %s", i.channel_id)
         return
     except Exception as exc:
@@ -339,6 +341,8 @@ async def deliver_copy(i, owner, destination, receipt, filename, data, view):
 
 
 async def save_ticket(i, channel, state, destination, reason):
+    if cfg().primary and (cfg().transcript not in artwork or cfg().footer not in artwork):
+        await load_main_artwork(i.guild)
     owner, level, _ = state
     number = str(channel.id)[-6:]
     kind = next((key for key, slug in cfg().slugs.items() if channel.name.startswith(slug + "-")), channel.name.split("-ticket-")[0])
@@ -373,6 +377,8 @@ async def save_ticket(i, channel, state, destination, reason):
         receipt = await destination.fetch_message(receipt.id)
         if not has_transcript(receipt, filename, len(data)):
             raise RuntimeError("Discord did not confirm the HTML attachment")
+    if cfg().primary:
+        log_transcript_art(receipt, filename, len(data), "staff")
     return last_id, receipt, filename, data, view
 
 
@@ -1314,7 +1320,15 @@ async def fetch_main_image(session, slot, url):
             logging.warning("Main image %s failed (%s)", slot, type(exc).__name__)
 
 
+main_art_lock = asyncio.Lock()
+
+
 async def load_main_artwork(guild):
+    async with main_art_lock:
+        await restore_main_artwork(guild)
+
+
+async def restore_main_artwork(guild):
     # Signed CDN links are needed only once. Keep the originals in the same
     # private storage used by !setup, independently of any administrator overrides.
     if not main_server(guild) or all(key in artwork for key in MAIN_ART.values()):
@@ -1984,7 +1998,9 @@ async def refresh_main_panels(guild):
                     current = str([item.to_dict() for item in msg.components])
                     expected = str(view.to_components())
                     filenames = [artwork[source][0] for source in sources]
-                    if (all(name in current for name in filenames) and
+                    menu_ready = slot != "dashboard" or all(
+                        key in current and label in current for key, label, _ in cfg().options)
+                    if (menu_ready and all(name in current for name in filenames) and
                             all(str(e.id) in current for e in cfg().icons.values() if str(e.id) in expected)):
                         logging.info("Main panel %s already current", slot)
                     else:
@@ -2024,6 +2040,79 @@ async def refresh_verify_panel(guild):
         logging.warning("Could not refresh verification panel: %s", exc.status)
 
 
+def log_transcript_art(message, filename, size, destination):
+    parts = message.components[0].to_dict().get("components", [])
+    def contains(item, key):
+        return key in artwork and item.get("type") == 12 and artwork[key][0] in str(item)
+    logging.info("Main panel %s %s transcript=%s footer=%s HTML=%s", destination, filename,
+                 bool(parts and contains(parts[0], cfg().transcript)),
+                 bool(parts and contains(parts[-1], cfg().footer)),
+                 has_transcript(message, filename, size))
+
+
+def old_transcript(message):
+    if message.author.id != bot.user.id or message.webhook_id or len(message.components) != 1:
+        return
+    parts = message.components[0].to_dict().get("components", [])
+    if [p.get("type") for p in parts] != [14, 10, 10, 14, 10, 13, 14]:
+        return
+    title, summary = parts[1]["content"], parts[2]["content"]
+    number = re.match(r"^## Ticket #(\d{6}) ", title)
+    owner = re.match(r"^\*\*Opened by\*\*  <@(\d+)>", summary)
+    file = next(file_components(message), None)
+    if (number and owner and file and file.name == f"ticket-{number[1]}.html"
+            and file.media.attachment_id and urlsplit(file.media.url).hostname == "cdn.discordapp.com"):
+        return int(owner[1]), title, summary, file
+
+
+async def restore_transcript_card(message, record, destination):
+    owner, title, summary, file = record
+    data = await file.media.read()
+    if not data or len(data) != file.size:
+        raise ValueError("Incomplete transcript")
+    # Use only this message's own file, even when editing a matching DM.
+    reason = message.components[0].to_dict()["components"][4]["content"]
+    ui = discord.ui
+    view = ui.LayoutView(timeout=None)
+    view.add_item(ui.Container(
+        gallery(art_url(cfg().transcript)),
+        ui.TextDisplay(ticket_heading(title.removeprefix("## "), "transcript")),
+        ui.TextDisplay(summary), ui.Separator(), ui.TextDisplay(reason),
+        ui.File("attachment://" + file.name), footer()))
+    files = art_files(cfg().transcript, cfg().footer)
+    files.append(discord.File(io.BytesIO(data), filename=file.name))
+    result = await message.edit(view=view, attachments=files, allowed_mentions=discord.AllowedMentions.none())
+    log_transcript_art(result, file.name, len(data), destination)
+
+
+async def refresh_recent_transcripts(destination):
+    if (not cfg().primary or destination.id != MAIN_TRANSCRIPTS
+            or cfg().transcript not in artwork or cfg().footer not in artwork):
+        return
+    async for message in destination.history(limit=25):
+        record = old_transcript(message)
+        if not record:
+            if message.author.id == bot.user.id:
+                for attachment in file_components(message):
+                    if attachment.name and re.fullmatch(r"ticket-\d{6}\.html", attachment.name):
+                        log_transcript_art(message, attachment.name, attachment.size, "existing")
+            continue
+        try:
+            await restore_transcript_card(message, record, "staff")
+            owner, title, summary, file = record
+            user = bot.get_user(owner) or await bot.fetch_user(owner)
+            room = user.dm_channel or await user.create_dm()
+            async for dm in room.history(limit=10, around=message.created_at):
+                if abs((dm.created_at - message.created_at).total_seconds()) > 180:
+                    continue
+                copy = old_transcript(dm)
+                if copy and copy[:3] == record[:3] and copy[3].size == file.size:
+                    await restore_transcript_card(dm, copy, "DM")
+                    break
+        except (discord.DiscordException, ValueError, aiohttp.ClientError, TimeoutError) as exc:
+            logging.warning("Main panel transcript refresh failed (%s, %s)", type(exc).__name__, getattr(exc, "code", None))
+
+
 async def refresh_ticket_buttons(guild):
     changed = 0
     for room in guild.text_channels:
@@ -2039,15 +2128,49 @@ async def refresh_ticket_buttons(guild):
                             and (item.custom_id or "").startswith(("fsrp:claim:", "fsrp:close:"))]
                 if not controls:
                     continue
-                if any(item.style != discord.ButtonStyle.secondary for item in controls):
-                    for item in controls:
+                edits = {}
+                for item in controls:
+                    icon = cfg().icons.get(item.custom_id.split(":")[1])
+                    if icon and getattr(item.emoji, "id", None) != icon.id:
+                        item.emoji = icon
+                        edits["view"] = view
+                    if item.style != discord.ButtonStyle.secondary:
                         item.style = discord.ButtonStyle.secondary
-                    await message.edit(view=view, allowed_mentions=discord.AllowedMentions.none())
+                        edits["view"] = view
+                # Only replace blank artwork slots on tickets opened before the migration.
+                # Preserve answers, assignment, profile, and every existing control.
+                card = view.children[0]
+                if (cfg().primary and isinstance(card, discord.ui.Container)
+                        and cfg().opening in artwork and cfg().footer in artwork
+                        and isinstance(card.children[0], discord.ui.Separator)
+                        and isinstance(card.children[-1], discord.ui.Separator)
+                        and not message.attachments):
+                    body = card.children[1:-1]
+                    card.clear_items()
+                    card.add_item(gallery(art_url(cfg().opening)))
+                    for item in body:
+                        card.add_item(item)
+                    card.add_item(footer())
+                    edits.update(view=view, attachments=art_files(cfg().opening, cfg().footer))
+                if edits:
+                    message = await message.edit(**edits, allowed_mentions=discord.AllowedMentions.none())
                     changed += 1
+                if cfg().primary:
+                    check_ticket_art(room, message)
                 break
         except discord.HTTPException as exc:
             logging.warning("Could not update ticket buttons: %s", exc.status)
-    logging.info("Updated gray buttons on %d existing ticket cards", changed)
+    logging.info("Main panel updates on %d existing ticket cards", changed)
+
+
+def check_ticket_art(channel, message):
+    parts = message.components[0].to_dict().get("components", [])
+    def matches(item, source):
+        return (item.get("type") == 12 and source in artwork and
+                artwork[source][0] in str(item.get("items", [])))
+    logging.info("Main panel ticket #%s assistance=%s footer=%s", str(channel.id)[-6:],
+                 bool(parts and matches(parts[0], cfg().opening)),
+                 bool(parts and matches(parts[-1], cfg().footer)))
 
 
 async def welcome_member(member):
@@ -2188,6 +2311,7 @@ class Request(discord.ui.Modal):
 
     async def open(self, i, account):
         g = i.guild
+        bind(g)
         async def send(text):
             await status_update(i, text)
         if (self.staff, self.category) != (cfg().staff, cfg().category):
@@ -2201,6 +2325,9 @@ class Request(discord.ui.Modal):
                 return await send(f"You already have a ticket in {ch.mention}.")
         name = account["name"] if account else ""
         result = await account_details(account) if account else None
+        if cfg().primary and (cfg().opening not in artwork or cfg().footer not in artwork):
+            # A form can arrive while the startup task is restoring the private archive.
+            await load_main_artwork(g)
         image = await get_banner(self.panel.channel) if cfg().opening == BANNER_URL else None
         files = art_files(cfg().opening, cfg().footer)
         banner = art_url(cfg().opening)
@@ -2214,10 +2341,12 @@ class Request(discord.ui.Modal):
         ch = await g.create_text_channel(ticket_name(self.kind, i.user.name, i.user.id),category=cat,topic=topic+str(role.id),overwrites=perms)
         try:
             view = ticket_view(ch,i.user,role,name,result,self.title,[(label, field.value) for label, field in self.answers],banner)
-            await ch.send(files=files, view=view, allowed_mentions=ping_only(role))
+            opening = await ch.send(files=files, view=view, allowed_mentions=ping_only(role))
         except Exception:
             await ch.delete(reason="Ticket opening failed")
             raise
+        if cfg().primary:
+            check_ticket_art(ch, opening)
         await check_ping(ch, role)
         await send(f"Your private ticket is ready in {ch.mention}.")
 
@@ -2391,8 +2520,6 @@ async def on_ready():
     logging.info("Server setup ready for %d servers; setup and owner commands registered: %s",
                  len(bot.guilds), all(bot.get_command(name) for name in ("setup","globalban","unglobalban")))
     logging.info("Discord connected as %s",bot.user)
-    logo = bot.get_emoji(1585139865035481280)
-    logging.info("Dashboard emoji available in bot cache: %s", bool(logo and logo.is_usable()))
     g = bot.get_guild(MAIN_GUILD_ID)
     logging.info("Main Discord server connected=%s, bot application ID=%s", bool(g), bot.user.id)
     bind(g)
@@ -2419,11 +2546,13 @@ async def on_ready():
                 logging.warning("Main transcript checks: private=%s view=%s send=%s files=%s embeds=%s",
                                 not target.permissions_for(g.default_role).view_channel, perms.view_channel,
                                 perms.send_messages, perms.attach_files, perms.embed_links)
-    await asyncio.gather(check_whitelist_access(), get_banner(), load_artwork("verification", VERIFY_BANNER), load_artwork("ticket-footer", FOOTER),
-                         load_discord_artwork("notifications", NOTIFICATIONS_TOP, 1585385020166639838),
-                         load_discord_artwork("transcript-banner", TRANSCRIPT_TOP, 1586079388225511614),
-                         load_artwork("dashboard", DASHBOARD_TOP),
-                         load_artwork("discord-regulations", REGULATIONS_TOP))
+    if any(default_settings(server).florida for server in bot.guilds):
+        await asyncio.gather(check_whitelist_access(), get_banner(), load_artwork("verification", VERIFY_BANNER),
+                             load_artwork("ticket-footer", FOOTER),
+                             load_discord_artwork("notifications", NOTIFICATIONS_TOP, 1585385020166639838),
+                             load_discord_artwork("transcript-banner", TRANSCRIPT_TOP, 1586079388225511614),
+                             load_artwork("dashboard", DASHBOARD_TOP),
+                             load_artwork("discord-regulations", REGULATIONS_TOP))
 
     if g:
         for rid in cfg().pings:
@@ -2433,8 +2562,8 @@ async def on_ready():
         await refresh_ticket_buttons(g)
 
     if g and dest and dest.permissions_for(dest.guild.me).read_message_history:
-        # Check the representation returned by Discord without downloading transcript contents.
         try:
+            await refresh_recent_transcripts(dest)
             async for msg in dest.history(limit=5):
                 if msg.author.id != bot.user.id:
                     continue
