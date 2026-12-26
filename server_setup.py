@@ -56,7 +56,7 @@ def build(guild, data, previous=None):
     if not data.get("images", {}).get("whitelist"):
         s.whitelist = s.dashboard
     s.options = tuple(item for item in s.options
-                      if (item[0] != "group" or s.florida) and (item[0] != "notifications" or s.pings))
+                      if (item[0] != "group" or s.whitelist_roles) and (item[0] != "notifications" or s.pings))
     return s
 
 
@@ -165,7 +165,7 @@ def menu(guild, note=None):
         ("members", "Welcome and verification", "Channels, Monolith roles and welcome message"),
         ("pings", "Notification roles", "Choose up to six self-service roles"),
         *(("art_" + k, "Banner · " + label, "Upload an image or restore the default")
-          for k, label in ART.items() if k != "whitelist" or s.florida)
+          for k, label in ART.items() if k != "whitelist" or s.whitelist_roles)
     ]
     select = ui.Select(custom_id=PREFIX + "edit", placeholder="Choose a setting to edit",
                        options=[discord.SelectOption(label=b, value=a, description=c) for a,b,c in options])
