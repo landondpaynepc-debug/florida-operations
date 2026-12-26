@@ -282,7 +282,7 @@ def log_channel(guild):
     channel = guild.get_channel(cfg().transcript_channel)
     if not isinstance(channel, discord.TextChannel):
         return None
-    if cfg().data.get("transcript_channel") and channel.permissions_for(guild.default_role).view_channel:
+    if (cfg().primary or cfg().data.get("transcript_channel")) and channel.permissions_for(guild.default_role).view_channel:
         return None
     perms = channel.permissions_for(guild.me)
     if not (perms.view_channel and perms.send_messages and perms.attach_files and perms.embed_links):
@@ -1258,6 +1258,11 @@ FLORIDA_GUILD_ID = 1036752281858744410
 MAIN_GUILD_ID = 1397714170157338667
 MAIN_MEMBER = 1586127696994373782
 MAIN_WELCOME = 1586127760869429389
+MAIN_TICKETS = 1586127728413900872
+MAIN_TRANSCRIPTS = 1586256702821634220
+MAIN_VERIFICATION = 1586127712114835466
+MAIN_VERIFIED = 1586127699594711173
+MAIN_UNVERIFIED = 1586127700572241984
 MAIN_TEAMS = ((1586127681148420268, "Staff"), (1586127673414000754, "High Rank"),
               (1586127646289428480, "Senior High Rank"))
 MONOLITH_API = "https://config.monolithtech.cc/api/v1"
@@ -1910,7 +1915,7 @@ async def welcome_member(member):
         else:
             logging.warning("Member role unavailable or above the bot")
     unverified = member.guild.get_role(cfg().unverified)
-    if (unverified and unverified.is_assignable() and not member.get_role(cfg().verified)
+    if (not cfg().join_role and unverified and unverified.is_assignable() and not member.get_role(cfg().verified)
             and not member.get_role(cfg().unverified)):
         try:
             await member.add_roles(unverified, reason="Joined the server")
@@ -1932,7 +1937,7 @@ async def welcome_member(member):
         text = f"Welcome to **{cfg().brand}**, {member.mention}!"
     wave = cfg().icons.get("wave") or "\U0001f44b"
     joined = int(member.joined_at.timestamp()) if member.joined_at else int(discord.utils.utcnow().timestamp())
-    hint = f"\n-# Can't chat yet? Verify in {link} to get started." if cfg().verified else ""
+    hint = f"\n-# Visit {link} to verify your Roblox account." if cfg().verified and verification else ""
     try:
         msg = await channel.send(f"{wave} {text}{hint}",
             allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=[member], replied_user=False),
@@ -2129,8 +2134,7 @@ async def on_interaction(i):
 
 
 def main_server(guild):
-    return guild is not None and (guild.id == MAIN_GUILD_ID or
-        (guild.get_role(MAIN_MEMBER) is not None and guild.get_channel(MAIN_WELCOME) is not None))
+    return guild is not None and guild.id == MAIN_GUILD_ID
 
 
 def default_settings(guild):
@@ -2145,11 +2149,14 @@ def default_settings(guild):
         primary=primary, join_role=MAIN_MEMBER if primary else 0,
         team_names=tuple(label for _, label in teams),
         florida=fl, locked=False, brand=brand, greeting="", icons={} if guild else icons, options=DASH_OPTIONS,
-        category=CATEGORY_ID if fl else 0, transcript_channel=TRANSCRIPT_CHANNEL if fl else 0,
+        category=MAIN_TICKETS if primary else CATEGORY_ID if fl else 0,
+        transcript_channel=MAIN_TRANSCRIPTS if primary else TRANSCRIPT_CHANNEL if fl else 0,
         staff=teams[0][0] if fl or primary else 0, management=teams[1][0] if fl or primary else 0,
         directive=teams[2][0] if fl or primary else 0,
-        welcome=MAIN_WELCOME if primary else WELCOME_CHANNEL if fl else 0, verify_channel=0,
-        verified=VERIFIED_ID if fl else 0, unverified=UNVERIFIED_ID if fl else 0,
+        welcome=MAIN_WELCOME if primary else WELCOME_CHANNEL if fl else 0,
+        verify_channel=MAIN_VERIFICATION if primary else 0,
+        verified=MAIN_VERIFIED if primary else VERIFIED_ID if fl else 0,
+        unverified=MAIN_UNVERIFIED if primary else UNVERIFIED_ID if fl else 0,
         pings=PING_ROLES if fl else (), protected=WHITELIST_ROLES if fl else {MAIN_MEMBER} if primary else set(),
         logo=DASH_LOGO if fl else "📋", mailbox=MAILBOX if fl else "📬",
         title="Support & Assistance", button="Open",
@@ -2210,10 +2217,9 @@ def check_main_settings(guild):
     logging.info("Main commands ready=%s", all(bot.get_command(cmd) for cmd in
                  ("ticketpanel", "dashboard", "verify", "say", "escalate", "deescalate",
                   "setup", "globalban", "unglobalban")))
-    for item in [*guild.channels, *guild.roles]:
-        name = re.sub("[^a-z ]", "", item.name.lower()).strip()
-        if re.search("ticket|assist|transcript|verif|support|member|dashboard", name):
-            logging.info("Main routing candidate %s %s %s", type(item).__name__, item.id, name[:60])
+    logging.info("Main ticket category ready=%s, Monolith installed=%s, ban permission=%s",
+                 isinstance(guild.get_channel(cfg().category), discord.CategoryChannel),
+                 bool(monolith_app(guild)), perms.ban_members)
 
 
 @bot.event
@@ -2230,16 +2236,13 @@ async def on_ready():
     logging.info("Discord connected as %s",bot.user)
     logo = bot.get_emoji(1585139865035481280)
     logging.info("Dashboard emoji available in bot cache: %s", bool(logo and logo.is_usable()))
-    g = next((server for server in bot.guilds if server.get_channel(MAIN_WELCOME)), None) or bot.get_guild(MAIN_GUILD_ID)
+    g = bot.get_guild(MAIN_GUILD_ID)
     logging.info("Main Discord server connected=%s, bot application ID=%s", bool(g), bot.user.id)
     bind(g)
     if g:
         check_main_settings(g)
     await check_monolith(g or discord.Object(id=MAIN_GUILD_ID))
     if g:
-        logging.info("Whitelist setup: group=%s key=%s eligible roles=%d/%d",
-                     bool(WHITELIST_GROUP), bool(os.getenv("ROBLOX_API_KEY")),
-                     sum(g.get_role(rid) is not None for rid in WHITELIST_ROLES), len(WHITELIST_ROLES))
         for rid in (cfg().verified, cfg().unverified):
             role = g.get_role(rid)
             logging.info("Verification role %s available: %s, manageable: %s", rid, bool(role), bool(role and role.is_assignable() and g.me.guild_permissions.manage_roles))
@@ -2251,7 +2254,13 @@ async def on_ready():
         if dest:
             logging.info("Transcript visible to everyone: %s", dest.permissions_for(dest.guild.default_role).view_channel)
         else:
-            logging.warning("Transcript channel cached: %s", bool(bot.get_channel(TRANSCRIPT_CHANNEL)))
+            logging.warning("Transcript channel cached: %s", bool(g.get_channel(cfg().transcript_channel)))
+            target = g.get_channel(cfg().transcript_channel)
+            if target:
+                perms = target.permissions_for(g.me)
+                logging.warning("Main transcript checks: private=%s view=%s send=%s files=%s embeds=%s",
+                                not target.permissions_for(g.default_role).view_channel, perms.view_channel,
+                                perms.send_messages, perms.attach_files, perms.embed_links)
     await asyncio.gather(check_whitelist_access(), get_banner(), load_artwork("verification", VERIFY_BANNER), load_artwork("ticket-footer", FOOTER),
                          load_discord_artwork("notifications", NOTIFICATIONS_TOP, 1585385020166639838),
                          load_discord_artwork("transcript-banner", TRANSCRIPT_TOP, 1586079388225511614),
