@@ -1714,6 +1714,12 @@ async def on_member_update(before, after):
     job = verification_jobs.get((after.guild.id, after.id))
     if job and (before.nick != after.nick or before.roles != after.roles):
         job[1].set()
+    if main_server(after.guild) and not after.bot and before.roles != after.roles:
+        await server_setup.load(after.guild)
+        bind(after.guild)
+        verified = cfg().verified
+        if bool(before.get_role(verified)) != bool(after.get_role(verified)):
+            await sync_main_roles(after)
 
 
 @bot.event
@@ -1722,6 +1728,19 @@ async def on_audit_log_entry_create(entry):
         job = verification_jobs.get((entry.guild.id, getattr(entry.target, "id", None)))
         if job:
             job[1].set()
+        # Older members may be absent from the gateway member cache.
+        if (main_server(entry.guild) and entry.action == discord.AuditLogAction.member_role_update
+                and entry.target and not entry.guild.get_member(entry.target.id)):
+            await server_setup.load(entry.guild)
+            bind(entry.guild)
+            if any(role.id == cfg().verified for side in (entry.before, entry.after)
+                   for role in getattr(side, "roles", ())):
+                try:
+                    current = await entry.guild.fetch_member(entry.target.id)
+                    if not current.bot:
+                        await sync_main_roles(current)
+                except discord.HTTPException as exc:
+                    logging.warning("Monolith member refresh failed (HTTP %s)", exc.status)
 
 
 VERIFY_BANNER = "https://images-ext-1.discordapp.net/external/yQ8Yft-v_tAz82t4ss6RWsFv7Uq8Zf0i1BYJkGTveL4/https/config.monolithtech.cc/api/public/banners/ef3cab21a11a4af4/926f93ab02ee7088732cd2315027fb23733449a0bd36918c3b51366835ab6cef.png?format=webp&quality=lossless"
@@ -1842,7 +1861,10 @@ async def apply_verified(member, account):
                 or p.ban_members or p.kick_members or p.moderate_members):
             return "Staff need to configure a non-moderator Verified role in !setup."
         await member.add_roles(verified, reason="Confirmed Monolith account in DM")
-    if member.get_role(cfg().unverified):
+    if cfg().primary:
+        if not await sync_main_roles(member, confirmed=True):
+            return "Your account was confirmed. Ask staff to check the Member and Unverified role permissions."
+    elif member.get_role(cfg().unverified):
         await member.remove_roles(unverified, reason="Confirmed Monolith account in DM")
     if member.nick != account["name"]:
         try:
@@ -1968,6 +1990,185 @@ def verification_channel(guild):
         return guild.get_channel(cfg().verify_channel)
     return next((c for c in guild.text_channels if re.sub("[^a-z]", "", c.name.lower())
                  in ("verify", "verification")), None)
+
+
+async def sync_main_roles(member, *, confirmed=False):
+    """The Verified role is the access gate. Member alone never proves a link."""
+    guild = member.guild
+    verified = confirmed or bool(member.get_role(cfg().verified))
+    add_id, remove_id = ((MAIN_MEMBER, cfg().unverified) if verified
+                         else (cfg().unverified, MAIN_MEMBER))
+    add, remove = guild.get_role(add_id), guild.get_role(remove_id)
+    if not add or not remove or not guild.me.guild_permissions.manage_roles:
+        return False
+    permissions = add.permissions
+    if (not add.is_assignable() or not remove.is_assignable() or permissions.administrator
+            or permissions.manage_roles or permissions.manage_guild or permissions.ban_members
+            or permissions.kick_members or permissions.moderate_members):
+        logging.warning("Check Tallahassee role permissions and hierarchy before verification")
+        return False
+    try:
+        if not member.get_role(add_id):
+            await member.add_roles(add, reason="Sync Monolith verification status")
+        if member.get_role(remove_id):
+            await member.remove_roles(remove, reason="Sync Monolith verification status")
+        return True
+    except discord.HTTPException as exc:
+        logging.warning("Verification role sync failed (HTTP %s)", exc.status)
+        return False
+
+
+def verifylock_plan(guild, only=None):
+    """Save only the visibility bits we change. Leave private channels private."""
+    everyone = guild.default_role
+    member = guild.get_role(MAIN_MEMBER)
+    verified = guild.get_role(cfg().verified)
+    exempt = {cfg().verify_channel, cfg().welcome, cfg().transcript_channel, cfg().category}
+    storage = server_setup.storage(guild)
+    if storage:
+        exempt.add(storage.id)
+    # Avoid locking a category that would also hide a synced welcome/verification room.
+    special_parents = {c.category_id for c in guild.channels if c.id in exempt}
+    special_parents.add(cfg().category)
+    plan = {}
+    for room in ([only] if only else guild.channels):
+        if (room.id in exempt or room.id in special_parents or room.category_id == cfg().category
+                or (room.category_id and room.category_id not in special_parents and room.permissions_synced)):
+            continue
+        public = room.permissions_for(everyone).view_channel
+        member_access = room.overwrites_for(member).view_channel is True
+        if not public and not member_access:
+            continue
+        changes = {}
+        if not guild.me.guild_permissions.administrator and room.permissions_for(guild.me).view_channel:
+            old = room.overwrites_for(guild.me).view_channel
+            if old is None:
+                changes[str(guild.me.id)] = [None, True]
+        # Existing users may still hold the old automatic Member role. Neither
+        # that role nor an opt-in ping can bypass the Verified requirement.
+        for rid in (verified.id, MAIN_MEMBER, cfg().unverified, *cfg().pings, everyone.id):
+            role = guild.get_role(rid)
+            if not role:
+                continue
+            old = room.overwrites_for(role).view_channel
+            if rid == verified.id:
+                if old is False:
+                    continue
+                desired = True
+            elif rid in (everyone.id, cfg().unverified):
+                desired = False
+            elif old is True:
+                desired = None
+            else:
+                continue
+            if old != desired:
+                changes[str(rid)] = [old, desired]
+        if changes:
+            plan[str(room.id)] = changes
+    return plan
+
+
+async def apply_visibility(guild, plan, undo=False):
+    failed = set()
+    for cid, changes in plan.items():
+        room = guild.get_channel(int(cid))
+        if not room:
+            continue
+        for rid, (old, new) in (reversed(changes.items()) if undo else changes.items()):
+            role = guild.me if int(rid) == guild.me.id else guild.get_role(int(rid))
+            if not role:
+                continue
+            overwrite = room.overwrites_for(role)
+            expected, desired = (new, old) if undo else (old, new)
+            if overwrite.view_channel == desired:
+                continue
+            if overwrite.view_channel != expected:
+                failed.add(cid)
+                continue
+            overwrite.view_channel = desired
+            try:
+                await room.set_permissions(role, overwrite=None if overwrite.is_empty() else overwrite,
+                                           reason="Restore visibility" if undo else "Require Monolith verification")
+            except discord.HTTPException as exc:
+                logging.warning("Verifylock channel %s failed (Discord %s)", cid, exc.code)
+                failed.add(cid)
+                break
+    return failed
+
+
+@bot.event
+async def on_guild_channel_create(channel):
+    guild = channel.guild
+    if not main_server(guild):
+        return
+    await server_setup.load(guild)
+    bind(guild)
+    async with server_setup._locks.setdefault(guild.id, asyncio.Lock()):
+        if cfg().locked or "verifylock" not in cfg().data:
+            return
+        changes = verifylock_plan(guild, channel)
+        if changes:
+            data = dict(cfg().data)
+            data["verifylock"] = {**data["verifylock"], **changes}
+            await server_setup.save(guild, data)
+            await apply_visibility(guild, changes)
+
+
+@bot.command()
+@commands.guild_only()
+@commands.has_guild_permissions(administrator=True)
+async def verifylock(ctx, *, mode="on"):
+    guild = ctx.guild
+    mode = mode.strip().lower()
+    if not main_server(guild) or mode not in ("on", "off"):
+        return await ctx.send("Use `!verifylock` or `!verifylock off` in Tallahassee.", delete_after=12)
+    async with server_setup._locks.setdefault(guild.id, asyncio.Lock()):
+        if cfg().locked:
+            return await ctx.send("Restore access to operations-config before changing verification.", delete_after=15)
+        data = dict(cfg().data)
+        prior = data.get("verifylock")
+        undo = mode == "off"
+        if undo and prior is None:
+            return await ctx.send("Verification lock is already off.", delete_after=10)
+        if not undo:
+            roles = [guild.get_role(r) for r in (cfg().verified, cfg().unverified, MAIN_MEMBER)]
+            if ((cfg().verified, cfg().unverified) != (MAIN_VERIFIED, MAIN_UNVERIFIED)):
+                return await ctx.send("Check Tallahassee's Verified and Unverified roles in `!setup` first.", delete_after=20)
+            if (not guild.me.guild_permissions.manage_roles or not bot.intents.members
+                    or not all(role and role.is_assignable() for role in roles)):
+                return await ctx.send("Check Manage Roles, the bot's role position and Server Members Intent.", delete_after=20)
+            room = verification_channel(guild)
+            if not room or not (room.permissions_for(roles[1]).view_channel
+                                and room.permissions_for(roles[1]).read_message_history):
+                return await ctx.send("Give Unverified access to the verification channel and its history first.", delete_after=20)
+        plan = prior or {}
+        if not undo:
+            plan = {cid: dict(changes) for cid, changes in plan.items()}
+            for cid, changes in verifylock_plan(guild).items():
+                for rid, change in changes.items():
+                    plan.setdefault(cid, {}).setdefault(rid, change)
+            data["verifylock"] = plan
+            if prior != plan:
+                await server_setup.save(guild, data)
+        failed = await apply_visibility(guild, plan, undo)
+        if failed:
+            retry = "!verifylock off" if undo else "!verifylock"
+            return await ctx.send(f"Could not update {len(failed)} channels. Check permissions and retry `{retry}`. "
+                                  "The original visibility settings are saved.", delete_after=45)
+        if undo:
+            del data["verifylock"]
+            await server_setup.save(guild, data)
+            return await ctx.send("Verification lock is off. Previous channel visibility restored.", delete_after=15)
+        await ctx.send(f"Verification lock is on. {room.mention} remains accessible. "
+                       "Use `!verifylock off` to restore visibility.", delete_after=20)
+
+
+@verifylock.error
+async def verifylock_error(ctx, error):
+    if isinstance(error, commands.MissingPermissions):
+        return await ctx.send("Only administrators can change the verification lock.", delete_after=8)
+    logging.error("Verifylock failed (%s)", type(getattr(error, "original", error)).__name__)
+    await ctx.send("Could not finish changing visibility. Check Manage Roles and private settings access.", delete_after=20)
 
 
 def is_verify_panel(message, bot_id):
@@ -2194,7 +2395,9 @@ async def welcome_member(member):
     channel = member.guild.get_channel(cfg().welcome)
     if member.bot:
         return
-    if cfg().join_role and not member.get_role(cfg().join_role):
+    if cfg().primary and ("verifylock" in cfg().data or member.get_role(cfg().verified)):
+        await sync_main_roles(member)
+    elif cfg().join_role and not member.get_role(cfg().join_role):
         role = member.guild.get_role(cfg().join_role)
         if role and role.is_assignable() and member.guild.me.guild_permissions.manage_roles:
             try:
@@ -2506,6 +2709,8 @@ async def on_guild_remove(guild):
 
 
 def check_main_settings(guild):
+    logging.info("Main verifylock registered=%s active=%s", bool(bot.get_command("verifylock")),
+                 "verifylock" in cfg().data)
     logging.info("Main whitelist roles found=%d/%d", sum(bool(guild.get_role(r)) for r in cfg().whitelist_roles),
                  len(cfg().whitelist_roles))
     member = guild.get_role(MAIN_MEMBER)
@@ -2518,7 +2723,7 @@ def check_main_settings(guild):
     logging.info("Main routing: category=%s logs=%s welcome=%s teams=%s", cfg().category,
                  cfg().transcript_channel, cfg().welcome, cfg().teams)
     logging.info("Main commands ready=%s", all(bot.get_command(cmd) for cmd in
-                 ("ticketpanel", "dashboard", "verify", "say", "escalate", "deescalate",
+                 ("ticketpanel", "dashboard", "verify", "verifylock", "say", "escalate", "deescalate",
                   "setup", "globalban", "unglobalban")))
     logging.info("Main ticket category ready=%s, Monolith installed=%s, ban permission=%s",
                  isinstance(guild.get_channel(cfg().category), discord.CategoryChannel),
