@@ -1739,6 +1739,14 @@ async def check_monolith(guild):
             if cfg().primary:
                 room = verification_channel(guild)
                 unverified = guild.get_role(cfg().unverified)
+                if is_panel_url(target):
+                    # Only a Discord message jump URL, never a personal login URL.
+                    logging.info("Monolith verification public panel: %s", target)
+                app_role = next((r for r in guild.roles if r.is_bot_managed()
+                                 and r.tags.bot_id == MONOLITH_APP_ID), None)
+                verified = guild.get_role(cfg().verified)
+                if app_role and verified:
+                    logging.info("Monolith app role above Verified: %s", app_role > verified)
                 if room and unverified:
                     perms = room.permissions_for(unverified)
                     logging.info("Monolith verification channel: visible=%s commands=%s",
