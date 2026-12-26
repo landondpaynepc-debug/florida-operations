@@ -84,7 +84,7 @@ def ticket_view(ch, member, role, name, result, title, answers, banner):
         return ui.TextDisplay(f"**{label}**\n{fence}\n{value}\n{fence}")
     card = ui.Container(
         gallery(banner),
-        ui.TextDisplay(f"## {title} \u00b7 #{number}\nThank you for reaching out. A staff member will review your request shortly."),
+        ui.TextDisplay(f"{ticket_heading(title, 'ticket')} \u00b7 #{number}\nThank you for reaching out. A staff member will review your request shortly."),
         ui.Separator(),
         ui.TextDisplay(f"**Opened by**  {member.mention}  \u00b7  \u0060{member.id}\u0060\n**Opened**  <t:{opened}:R>\n**Staff**  {role.mention}"),
         ui.Separator(),
@@ -266,7 +266,7 @@ def transcript_view(title, owner, claimed, closer, opened, closed, count, reason
                f"**Messages**  {count:,}")
     card = ui.Container(
         gallery(art_url(cfg().transcript)),
-        ui.TextDisplay(f"## {title}"),
+        ui.TextDisplay(ticket_heading(title, "transcript")),
         ui.TextDisplay(summary),
         ui.Separator(),
         ui.TextDisplay(f"**Reason**  {clean(reason)}\n-# Download the transcript and open it in a browser."),
@@ -715,8 +715,14 @@ GAME_RULES = (
 DASH_LOGO = "<:Palm_Beach_Logo:1585139865035481280>"
 
 
-def dashboard_heading(title):
-    return f"## {cfg().icons.get('logo') or cfg().logo}  {title}"
+def dashboard_heading(title, icon="logo"):
+    emoji = cfg().icons.get(icon) or cfg().icons.get("logo") or cfg().logo
+    return f"## {emoji}  {title}"
+
+
+def ticket_heading(title, icon):
+    emoji = cfg().icons.get(icon)
+    return f"## {emoji}  {title}" if emoji else f"## {title}"
 
 
 def dashboard_view():
@@ -756,7 +762,7 @@ def dashboard_page(key):
         rules = GAME_RULES
     else:
         raise ValueError("Unknown rules page")
-    card.add_item(ui.TextDisplay(dashboard_heading(title) + "\n*" + intro.replace("Florida State Roleplay", cfg().brand) + "*"))
+    card.add_item(ui.TextDisplay(dashboard_heading(title, key) + "\n*" + intro.replace("Florida State Roleplay", cfg().brand) + "*"))
     for n, (label, text) in enumerate(rules, 1):
         text = text.replace("Florida State Roleplay", cfg().brand)
         card.add_item(ui.Separator())
@@ -790,21 +796,31 @@ ICON_NAMES = {
     "wave": ("Wave_animated",),
 }
 icons = {}
+MAIN_ICONS = {
+    "logo": ("star", "badge"), "mailbox": ("mail", "ticket"),
+    "verification": ("shieldv2", "badge"), "ticket": ("ticket", "mail"),
+    "transcript": ("whitefolder", "paper"), "discord": ("book",),
+    "game": ("controller", "game"), "notifications": ("notificationbell", "bell"),
+    "news": ("pc_news", "announcement"), "session": ("game", "robloxlogo"),
+    "question": ("questionmark", "info"), "report": ("warn", "handcuffs"),
+    "appeal": ("signature", "paper"), "purchase": ("shoppingbag", "robux"),
+    "claim": ("check_white",), "close": ("cross_white",),
+    "wave": ("bwave",), "status": ("info",),
+}
 
 
 def match_icons(guild):
     usable = {emoji.name.casefold(): emoji for emoji in guild.emojis if emoji.is_usable()}
-    if cfg().primary:
-        names = sorted(usable)
-        for start in range(0, len(names), 30):
-            logging.info("Main emoji inventory: %s", ", ".join(names[start:start+30]))
+    names = ICON_NAMES | MAIN_ICONS if cfg().primary else ICON_NAMES
     cfg().icons.clear()
-    for key, aliases in ICON_NAMES.items():
+    for key, aliases in names.items():
         for alias in aliases:
             if alias.casefold() in usable:
                 cfg().icons[key] = usable[alias.casefold()]
                 break
-    logging.info("Notification icons: %s", [cfg().icons[k].name if k in cfg().icons else "fallback" for k in PING_ICONS])
+    if cfg().primary:
+        logging.info("Main emoji matches %d/%d missing=%s", len(MAIN_ICONS.keys() & cfg().icons.keys()),
+                     len(MAIN_ICONS), sorted(MAIN_ICONS.keys() - cfg().icons.keys()))
 
 
 async def load_discord_artwork(label, url, attachment_id):
@@ -842,6 +858,7 @@ PING_ROLES = (
     1584365326261424209, 1584365313154220122, 1584365274172231831,
     1584365130664255488, 1584365382284738622, 1584365479378558986,
 )
+MAIN_PINGS = {1586127701939458080: "news", 1586127703403274423: "session"}
 PING_ICONS = ("department", "event", "giveaway", "poll", "session", "shouts")
 PING_PREFIX = "florida:ping:"
 changing_notifications = set()
@@ -862,7 +879,7 @@ def notification_page(member, selected=None, notice=None):
         selected = {r.id for r in member.roles}
     card = ui.Container(
         gallery(art_url(cfg().notifications)),
-        ui.TextDisplay(dashboard_heading("Notifications")),
+        ui.TextDisplay(dashboard_heading("Notifications", "notifications")),
         ui.TextDisplay("Select a role to receive its pings. A checkmark shows which roles you have. Select one again to remove it."),
         ui.Separator(),
     )
@@ -878,7 +895,7 @@ def notification_page(member, selected=None, notice=None):
             label = role.name if role else f"Unavailable role {index}"
             row.add_item(ui.Button(
                 label=(("\u2713 " if enabled else "") + label)[:80], disabled=not available,
-                emoji=cfg().icons.get(PING_ICONS[index-1]) or cfg().icons.get("notifications") or cfg().logo,
+                emoji=cfg().icons.get(MAIN_PINGS.get(rid, PING_ICONS[index-1])) or cfg().icons.get("notifications") or cfg().logo,
                 style=discord.ButtonStyle.secondary,
                 custom_id=f"{PING_PREFIX}{member.id}:{rid}:{action}",
             ))
@@ -1276,32 +1293,72 @@ MAIN_ART = {slot: f"guild:{MAIN_GUILD_ID}:default:{image_id}"
             for slot, image_id in MAIN_IMAGES.items()}
 
 
-async def load_main_artwork(guild):
-    # Resolve the original uploads by immutable attachment ID on every cold start.
-    wanted = {aid: slot for slot, aid in MAIN_IMAGES.items() if MAIN_ART[slot] not in artwork}
-    if not wanted:
+async def fetch_main_image(session, slot, url):
+    image_id = MAIN_IMAGES[slot]
+    path = f"/attachments/{MAIN_ART_CHANNEL}/{image_id}/image.png"
+    if not url.startswith(f"https://media.discordapp.net{path}?"):
         return
-    room = guild.get_channel(MAIN_ART_CHANNEL)
-    if room and room.permissions_for(guild.me).read_message_history:
+    original = "https://cdn.discordapp.com" + path + "?" + url.split("?", 1)[1].split("&format=")[0]
+    for source in (url, original):
         try:
-            async for post in room.history(limit=100, around=discord.Object(id=MAIN_IMAGES["dashboard"])):
+            async with session.get(source) as response:
+                if response.status != 200:
+                    logging.warning("Main image %s returned HTTP %s", slot, response.status)
+                    continue
+                data = await response.read()
+                if len(data) <= 8_000_000:
+                    ext = server_setup.file_type(data)
+                    artwork[MAIN_ART[slot]] = (f"tlh-{slot}-{image_id}.{ext}", data)
+                    return
+        except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
+            logging.warning("Main image %s failed (%s)", slot, type(exc).__name__)
+
+
+async def load_main_artwork(guild):
+    # Signed CDN links are needed only once. Keep the originals in the same
+    # private storage used by !setup, independently of any administrator overrides.
+    if not main_server(guild) or all(key in artwork for key in MAIN_ART.values()):
+        return
+    marker = "Tallahassee panel images " + str(MAIN_IMAGES["dashboard"])
+    room = server_setup.storage(guild)
+    try:
+        if room and not room.permissions_for(guild.default_role).view_channel:
+            async for post in room.history(limit=None):
+                if post.author.id != guild.me.id or post.webhook_id or post.content != marker:
+                    continue
                 for image in post.attachments:
-                    if image.id not in wanted or image.size > 8_000_000:
-                        continue
-                    slot = wanted[image.id]
-                    try:
-                        data = await image.read()
-                        ext = server_setup.file_type(data)
-                        artwork[MAIN_ART[slot]] = (f"tlh-{slot}-{image.id}.{ext}", data)
-                        del wanted[image.id]
-                    except (discord.HTTPException, aiohttp.ClientError, TimeoutError, ValueError) as exc:
-                        logging.warning("Main image %s failed (%s)", slot, type(exc).__name__)
-                if not wanted:
-                    break
-        except discord.HTTPException as exc:
-            logging.warning("Main artwork history failed (%s)", exc.status)
-    logging.info("Main artwork ready %d/%d, channel=%s missing=%s",
-                 len(MAIN_IMAGES)-len(wanted), len(MAIN_IMAGES), bool(room), list(wanted.values()))
+                    for slot, aid in MAIN_IMAGES.items():
+                        if image.filename.rsplit(".", 1)[0] == f"tlh-{slot}-{aid}" and image.size <= 8_000_000:
+                            data = await image.read()
+                            server_setup.file_type(data)
+                            artwork[MAIN_ART[slot]] = (image.filename, data)
+                break
+    except (discord.HTTPException, aiohttp.ClientError, TimeoutError, ValueError) as exc:
+        logging.warning("Main artwork restore failed (%s)", type(exc).__name__)
+    missing = [s for s in MAIN_IMAGES if MAIN_ART[s] not in artwork]
+    logging.info("Main artwork restored from private storage %d/%d", len(MAIN_IMAGES)-len(missing), len(MAIN_IMAGES))
+    if not missing:
+        return
+    links = os.getenv("MAIN_BANNER_URLS", "").split()
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+        await asyncio.gather(*(fetch_main_image(session, slot, url) for slot in missing
+                               for url in links if f"/{MAIN_IMAGES[slot]}/" in url))
+    missing = [s for s in MAIN_IMAGES if MAIN_ART[s] not in artwork]
+    logging.info("Main artwork ready %d/%d missing=%s", len(MAIN_IMAGES)-len(missing), len(MAIN_IMAGES), missing)
+    if missing or cfg().locked:
+        return
+    try:
+        if not room:
+            await server_setup.save(guild, dict(cfg().data))
+            room = server_setup.storage(guild)
+        if not room or room.permissions_for(guild.default_role).view_channel:
+            logging.warning("Main artwork requires private storage")
+            return
+        archive = await room.send(marker, files=art_files(*MAIN_ART.values()),
+                                  nonce=f"art{MAIN_IMAGES['dashboard']}", allowed_mentions=discord.AllowedMentions.none())
+        logging.info("Main artwork archived %d images", len(archive.attachments))
+    except (discord.HTTPException, ValueError, aiohttp.ClientError, TimeoutError) as exc:
+        logging.warning("Main artwork archive failed (%s, %s)", type(exc).__name__, getattr(exc, "code", None))
 
 
 MAIN_MEMBER = 1586127696994373782
@@ -1549,14 +1606,14 @@ def link_panel(guild, owner, url, status=None):
     view = ui.LayoutView(timeout=None)
     view.add_item(ui.Container(
         gallery(art_url(cfg().verification)),
-        ui.TextDisplay(dashboard_heading("Verify with Monolith")),
+        ui.TextDisplay(dashboard_heading("Verify with Monolith", "verification")),
         ui.TextDisplay(
             f"**{clean(guild.name)}**\nOpen the official Monolith post below and select **Verify with Monolith** there to get your personal Roblox verification link. "
             "Once Monolith updates your verification in the server, I'll send you a **Confirm Account** button here.\n\n"
             + (status or "If you've finished and haven't received the button, select **Check Status**.")),
         ui.ActionRow(
-            ui.Button(label="Open Monolith Panel", url=url),
-            ui.Button(label="Check Status", style=discord.ButtonStyle.secondary,
+            ui.Button(label="Open Monolith Panel", emoji=cfg().icons.get("verification"), url=url),
+            ui.Button(label="Check Status", emoji=cfg().icons.get("status"), style=discord.ButtonStyle.secondary,
                       custom_id=f"flmono:retry:{guild.id}:{owner}:0")),
         ui.TextDisplay("-# I'll check for 15 minutes. Keep your link private. Never send anyone your password or sign-in codes."),
         footer()))
@@ -1663,10 +1720,10 @@ def verify_panel():
     view = ui.LayoutView(timeout=None)
     view.add_item(ui.Container(
         gallery(art_url(cfg().verification)),
-        ui.TextDisplay(dashboard_heading("Verify with Monolith")),
+        ui.TextDisplay(dashboard_heading("Verify with Monolith", "verification")),
         ui.TextDisplay("Select **Verify with Monolith** for instructions in your DMs. Complete verification on the official Monolith panel, then confirm your Roblox profile here to sync your server nickname."),
         ui.ActionRow(
-            ui.Button(label="Verify with Monolith", style=discord.ButtonStyle.secondary, custom_id=VERIFY_START)),
+            ui.Button(label="Verify with Monolith", emoji=cfg().icons.get("verification"), style=discord.ButtonStyle.secondary, custom_id=VERIFY_START)),
         footer()))
     return view
 
@@ -1705,11 +1762,11 @@ def confirmation_view(guild, owner, account):
     linked = f"[{clean(account['displayName'])} (@{clean(account['name'])})](https://www.roblox.com/users/{account['id']}/profile)"
     view.add_item(ui.Container(
         gallery(art_url(cfg().verification)),
-        ui.TextDisplay(dashboard_heading("Confirm your Roblox account")),
+        ui.TextDisplay(dashboard_heading("Confirm your Roblox account", "verification")),
         ui.TextDisplay(f"**{clean(guild.name)}**\n{linked} \u00b7 {account['id']}\n\nConfirm only if this is your account. Your server nickname will become **{clean(account['name'])}**. We will never ask for your password or login codes."),
         ui.ActionRow(
-            ui.Button(label="Confirm Account", style=discord.ButtonStyle.secondary, custom_id=f"flmono:confirm:{key}"),
-            ui.Button(label="Not My Account", style=discord.ButtonStyle.secondary, custom_id=f"flmono:cancel:{key}")),
+            ui.Button(label="Confirm Account", emoji=cfg().icons.get("claim"), style=discord.ButtonStyle.secondary, custom_id=f"flmono:confirm:{key}"),
+            ui.Button(label="Not My Account", emoji=cfg().icons.get("close"), style=discord.ButtonStyle.secondary, custom_id=f"flmono:cancel:{key}")),
         footer(),
     ))
     return view
@@ -1895,6 +1952,54 @@ def verification_channel(guild):
                  in ("verify", "verification")), None)
 
 
+def is_verify_panel(message, bot_id):
+    if message.author.id != bot_id or not message.components:
+        return False
+    layout = discord.ui.LayoutView.from_message(message, timeout=None)
+    return any(getattr(item, "custom_id", None) in VERIFY_START_IDS for item in layout.walk_children())
+
+
+async def refresh_main_panels(guild):
+    """Upgrade the bot's existing landing cards without posting or pinging anyone."""
+    panels = (
+        (1584677922487271528, "dashboard", is_dashboard, dashboard_view),
+        (1586127742687252490, "assistance", is_assistance_panel, lambda: assistance_view(art_url(cfg().assistance))),
+        (cfg().verify_channel, "verification", is_verify_panel, verify_panel),
+    )
+    async with panel_lock:
+        for channel_id, slot, matches, render in panels:
+            room = guild.get_channel(channel_id)
+            sources = (getattr(cfg(), slot), cfg().footer)
+            if not room or not room.permissions_for(guild.me).read_message_history:
+                logging.warning("Main panel %s channel unavailable", slot)
+                continue
+            if not all(source in artwork for source in sources):
+                logging.warning("Main panel %s waiting for artwork", slot)
+                continue
+            try:
+                async for msg in room.history(limit=100):
+                    if msg.webhook_id or not matches(msg, guild.me.id):
+                        continue
+                    view = render()
+                    current = str([item.to_dict() for item in msg.components])
+                    expected = str(view.to_components())
+                    filenames = [artwork[source][0] for source in sources]
+                    if (all(name in current for name in filenames) and
+                            all(str(e.id) in current for e in cfg().icons.values() if str(e.id) in expected)):
+                        logging.info("Main panel %s already current", slot)
+                    else:
+                        result = await msg.edit(view=view, attachments=art_files(*sources),
+                                                allowed_mentions=discord.AllowedMentions.none())
+                        posted = str([item.to_dict() for item in result.components])
+                        logging.info("Main panel %s updated in place, artwork confirmed=%s",
+                                     slot, all(name in posted for name in filenames))
+                    break
+                else:
+                    logging.info("Main panel %s has no existing post", slot)
+            except (discord.HTTPException, ValueError, TypeError) as exc:
+                logging.warning("Main panel %s update failed (%s, %s)", slot, type(exc).__name__, getattr(exc, "code", None))
+
+
 async def refresh_verify_panel(guild):
     room = verification_channel(guild)
     if not room or not room.permissions_for(guild.me).read_message_history:
@@ -2023,7 +2128,7 @@ def review_view(member, form, account, review_id):
             heading = "Ticket Reason" if n == reason_index else label
             card.add_item(ui.TextDisplay(f"**{heading}**\n{clean(field.value)}"))
     card.add_item(ui.Separator())
-    card.add_item(ui.ActionRow(ui.Button(label="Create Ticket", style=discord.ButtonStyle.secondary,
+    card.add_item(ui.ActionRow(ui.Button(label="Create Ticket", emoji=cfg().icons.get("ticket"), style=discord.ButtonStyle.secondary,
                                          custom_id=f"flreview:{review_id}")))
     card.add_item(footer())
     view = ui.LayoutView(timeout=None)
@@ -2206,11 +2311,12 @@ def default_settings(guild):
         verify_channel=MAIN_VERIFICATION if primary else 0,
         verified=MAIN_VERIFIED if primary else VERIFIED_ID if fl else 0,
         unverified=MAIN_UNVERIFIED if primary else UNVERIFIED_ID if fl else 0,
-        pings=PING_ROLES if fl else (), protected=WHITELIST_ROLES if fl else {MAIN_MEMBER} if primary else set(),
+        pings=tuple(MAIN_PINGS) if primary else PING_ROLES if fl else (), protected=WHITELIST_ROLES if fl else {MAIN_MEMBER} if primary else set(),
         logo=DASH_LOGO if fl else "📋", mailbox=MAILBOX if fl else "📬",
         title="Support & Assistance", button="Open",
         description="Ask a question, submit a report, appeal a decision, or claim a purchase.",
-        dashboard_text=("Review the **Discord Rules** and **In-Game Rules**, check your eligibility for the **Whitelisted Group**, or choose your pings under **Notifications**."
+        dashboard_text=("Review the **Discord Rules** and **In-Game Rules**, or select **Notifications** to manage your news and session pings."
+                        if primary else "Review the **Discord Rules** and **In-Game Rules**, check your eligibility for the **Whitelisted Group**, or choose your pings under **Notifications**."
                         if fl else "Review the server rules before participating. Use the menu below to get started."),
         forms=FORMS.copy(), slugs=CHANNEL_NAMES.copy(), assistance=BANNER_URL if fl else images.get("assistance"),
         transcript=TRANSCRIPT_TOP if fl else images.get("transcript"), footer=FOOTER if fl else images.get("footer"),
@@ -2293,8 +2399,7 @@ async def on_ready():
     if g:
         check_main_settings(g)
         await load_main_artwork(g)
-        logging.info("Main notification roles configured=%d, candidates=%s", len(cfg().pings),
-                     [r.name for r in g.roles if re.search(r"ping|notify|announcement|giveaway|shout|session", r.name, re.I)])
+        logging.info("Main notification roles configured=%d", len(cfg().pings))
     await check_monolith(g or discord.Object(id=MAIN_GUILD_ID))
     if g:
         for rid in (cfg().verified, cfg().unverified):
@@ -2324,8 +2429,7 @@ async def on_ready():
         for rid in cfg().pings:
             role = g.get_role(rid)
             logging.info("Notification role %s (%s) assignable: %s", rid, role.name if role else "missing", can_assign_ping(role))
-        await refresh_verify_panel(g)
-        await refresh_notification_menu(g)
+        await refresh_main_panels(g)
         await refresh_ticket_buttons(g)
 
     if g and dest and dest.permissions_for(dest.guild.me).read_message_history:
