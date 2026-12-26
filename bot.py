@@ -2535,6 +2535,21 @@ def is_verify_panel(message, bot_id):
                 and is_panel_url(item.url or "")) for item in layout.walk_children())
 
 
+def full_verification_card(message, filenames):
+    # Discord represents inline banner uploads in the gallery media, which
+    # need not appear in the message's separate list of downloadable files.
+    items = message.components[0].to_dict().get("components", [])
+    if len(filenames) != 2 or len(items) < 3:
+        return False
+    for gallery_item, filename in zip((items[0], items[-1]), filenames):
+        if gallery_item.get("type") != discord.ComponentType.media_gallery.value:
+            return False
+        urls = [item.get("media", {}).get("url", "") for item in gallery_item.get("items", [])]
+        if not any(unquote(url.split("?")[0]).endswith("/" + filename) for url in urls):
+            return False
+    return True
+
+
 async def refresh_main_panels(guild):
     """Upgrade the bot's existing landing cards without posting or pinging anyone."""
     panels = (
@@ -2562,11 +2577,11 @@ async def refresh_main_panels(guild):
                     filenames = [artwork[source][0] for source in sources]
                     menu_ready = slot != "dashboard" or (DASH_MENU in current and all(
                         key in current and label in current for key, label, _ in cfg().options))
-                    verify_target = official_panels.get(guild.id)
                     verify_ready = slot != "verification" or (
                         VERIFY_START in current and "Verify with Monolith" in current
-                        and ("Send to DMs" in expected) == ("Send to DMs" in current)
-                        and (not verify_target or verify_target not in expected or verify_target in current))
+                        and full_verification_card(msg, filenames)
+                        and all(button.url in current for button in view.walk_children()
+                                if isinstance(button, discord.ui.Button) and button.url))
                     if (menu_ready and verify_ready
                             and all(name in current for name in filenames) and
                             all(str(e.id) in current for e in cfg().icons.values() if str(e.id) in expected)):
@@ -2575,8 +2590,9 @@ async def refresh_main_panels(guild):
                         result = await msg.edit(view=view, attachments=art_files(*sources),
                                                 allowed_mentions=discord.AllowedMentions.none())
                         posted = str([item.to_dict() for item in result.components])
-                        logging.info("Main panel %s updated in place, artwork confirmed=%s, images=%d",
-                                     slot, all(name in posted for name in filenames), len(result.attachments))
+                        complete = (full_verification_card(result, filenames) if slot == "verification"
+                                    else all(name in posted for name in filenames))
+                        logging.info("Main panel %s updated in place, artwork confirmed=%s", slot, complete)
                         if slot == "dashboard":
                             logging.info("Main panel dashboard options confirmed=%s",
                                          [label for _, label, _ in cfg().options if label in posted])
