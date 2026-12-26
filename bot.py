@@ -2039,13 +2039,8 @@ def verify_panel(target=None, *, channel_id=None):
     if cfg().primary and not target:
         target = official_panels.get(MAIN_GUILD_ID)
     view = ui.LayoutView(timeout=None)
-    if panel_in_channel(target, channel_id):
-        # Monolith already supplies the full banner and sign-in button here.
-        view.add_item(ui.Container(ui.Section(
-            ui.TextDisplay(f"Need help with [Monolith]({target})? Get the steps and confirm your account privately."),
-            accessory=ui.Button(label="Send to DMs", style=discord.ButtonStyle.secondary, custom_id=VERIFY_START))))
-        return view
-    if target and is_panel_url(target):
+    # In #verification the DM button is the only action needed. Always keep both banners.
+    if target and is_panel_url(target) and not panel_in_channel(target, channel_id):
         intro = "Open the official Monolith message and press **Verify with Monolith** to receive your personal Roblox sign-in link."
         actions = [ui.Button(label="Open Monolith", emoji=cfg().icons.get("verification"), url=target),
                    ui.Button(label="Send to DMs", style=discord.ButtonStyle.secondary, custom_id=VERIFY_START)]
@@ -2077,8 +2072,7 @@ async def verify(ctx):
             except LinkUnavailable:
                 return await ctx.send("Check Monolith and the verification channel in `!setup`.", delete_after=12)
         view = verify_panel(target, channel_id=ctx.channel.id)
-        compact = panel_in_channel(target, ctx.channel.id)
-        files = [] if compact else art_files(cfg().verification, cfg().footer)
+        files = art_files(cfg().verification, cfg().footer)
         if ctx.channel.permissions_for(ctx.me).read_message_history:
             async for msg in ctx.channel.history(limit=100):
                 if is_verify_panel(msg, ctx.me.id):
@@ -2552,8 +2546,6 @@ async def refresh_main_panels(guild):
         for channel_id, slot, matches, render in panels:
             room = guild.get_channel(channel_id)
             sources = (getattr(cfg(), slot), cfg().footer)
-            if slot == "verification" and panel_in_channel(official_panels.get(guild.id), channel_id):
-                sources = ()
             if not room or not room.permissions_for(guild.me).read_message_history:
                 logging.warning("Main panel %s channel unavailable", slot)
                 continue
@@ -2570,8 +2562,12 @@ async def refresh_main_panels(guild):
                     filenames = [artwork[source][0] for source in sources]
                     menu_ready = slot != "dashboard" or (DASH_MENU in current and all(
                         key in current and label in current for key, label, _ in cfg().options))
-                    verify_target = official_panels.get(guild.id, VERIFY_START)
-                    if (menu_ready and (slot != "verification" or (verify_target in current and VERIFY_START in current))
+                    verify_target = official_panels.get(guild.id)
+                    verify_ready = slot != "verification" or (
+                        VERIFY_START in current and "Verify with Monolith" in current
+                        and ("Send to DMs" in expected) == ("Send to DMs" in current)
+                        and (not verify_target or verify_target not in expected or verify_target in current))
+                    if (menu_ready and verify_ready
                             and all(name in current for name in filenames) and
                             all(str(e.id) in current for e in cfg().icons.values() if str(e.id) in expected)):
                         logging.info("Main panel %s already current", slot)
@@ -2579,8 +2575,8 @@ async def refresh_main_panels(guild):
                         result = await msg.edit(view=view, attachments=art_files(*sources),
                                                 allowed_mentions=discord.AllowedMentions.none())
                         posted = str([item.to_dict() for item in result.components])
-                        logging.info("Main panel %s updated in place, artwork confirmed=%s",
-                                     slot, all(name in posted for name in filenames))
+                        logging.info("Main panel %s updated in place, artwork confirmed=%s, images=%d",
+                                     slot, all(name in posted for name in filenames), len(result.attachments))
                         if slot == "dashboard":
                             logging.info("Main panel dashboard options confirmed=%s",
                                          [label for _, label, _ in cfg().options if label in posted])
