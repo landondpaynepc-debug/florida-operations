@@ -6,6 +6,7 @@ import io
 import asyncio
 import logging
 import os
+from collections import deque
 from datetime import datetime, timezone
 import aiohttp
 from aiohttp import web
@@ -1253,6 +1254,92 @@ class LinkUnavailable(Exception):
 
 
 MONOLITH_APP_ID = 1535138711816118333
+FLORIDA_GUILD_ID = 1036752281858744410
+MONOLITH_API = "https://config.monolithtech.cc/api/v1"
+_mono_key = os.getenv("MONOLITH_API_KEY", "").strip()
+_mono_requests = deque()
+_mono_retry = 0.0
+_mono_ready = False
+_mono_lock = asyncio.Lock()
+
+
+class MonolithUnavailable(ValueError):
+    """A lookup failed. Do not treat a service failure as a missing link."""
+
+
+def uses_monolith_api(guild):
+    return bool(_mono_key) and guild.id == FLORIDA_GUILD_ID
+
+
+async def monolith_read(path):
+    global _mono_retry
+    now = asyncio.get_running_loop().time()
+    while _mono_requests and now - _mono_requests[0] >= 60:
+        _mono_requests.popleft()
+    if now < _mono_retry or len(_mono_requests) >= 29:
+        raise MonolithUnavailable("cooldown")
+    _mono_requests.append(now)
+    # Only send the credential to the fixed Monolith origin, never to Roblox or redirects.
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session:
+        async with session.get(f"{MONOLITH_API}/{path}", allow_redirects=False,
+                               headers={"Authorization": "Bearer " + _mono_key}) as response:
+            if response.status == 429:
+                delay = response.headers.get("Retry-After", "")
+                _mono_retry = now + (max(1, int(delay)) if delay.isdecimal() else 60)
+                raise MonolithUnavailable("rate limit")
+            if response.status in (401, 403):
+                _mono_retry = now + 300
+                raise MonolithUnavailable(f"access denied HTTP {response.status}")
+            if response.status not in (200, 404):
+                raise MonolithUnavailable(f"HTTP {response.status}")
+            body = await response.json()
+            if not isinstance(body, dict):
+                raise MonolithUnavailable("invalid response")
+            if (path.startswith("links/") and body.get("ok") is False
+                    and body.get("error") == "not_found"):
+                return None
+            if response.status != 200 or body.get("ok") is not True or not isinstance(body.get("data"), dict):
+                raise MonolithUnavailable(f"unexpected response HTTP {response.status}")
+            return body["data"]
+
+
+async def ensure_monolith_key(guild):
+    global _mono_ready, _mono_retry
+    if not uses_monolith_api(guild):
+        raise MonolithUnavailable("wrong server or missing key")
+    async with _mono_lock:
+        if _mono_ready:
+            return
+        info = await monolith_read("me")
+        server, access = info.get("server"), info.get("access")
+        if not isinstance(server, dict) or str(server.get("id")) != str(FLORIDA_GUILD_ID):
+            _mono_retry = asyncio.get_running_loop().time() + 300
+            raise MonolithUnavailable("key belongs to another server")
+        if not isinstance(access, dict) or access.get("links") not in ("read", "write"):
+            _mono_retry = asyncio.get_running_loop().time() + 300
+            raise MonolithUnavailable("Account links Read permission missing")
+        _mono_ready = True
+        logging.info("Monolith API authenticated for Florida only. Account links read access confirmed")
+        acting_as = info.get("acting_as")
+        if isinstance(acting_as, dict) and str(acting_as.get("user_id")).isdecimal():
+            return int(acting_as["user_id"])
+
+
+async def api_account(guild, user_id):
+    await ensure_monolith_key(guild)
+    record = await monolith_read(f"links/{int(user_id)}")
+    if record is None:
+        return None
+    uid = str(record.get("roblox_id"))
+    if str(record.get("discord_id")) != str(user_id) or not re.fullmatch(r"[1-9][0-9]{0,18}", uid):
+        raise MonolithUnavailable("inconsistent account IDs")
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session:
+        account = await get(session, "users.roblox.com/v1/users/" + uid)
+    if (not isinstance(account, dict) or str(account.get("id")) != uid
+            or not isinstance(account.get("name"), str) or not account["name"]
+            or not account.get("displayName") or not account.get("created")):
+        raise MonolithUnavailable("invalid Roblox profile")
+    return account
 
 
 def monolith_app(guild):
@@ -1300,6 +1387,19 @@ async def check_monolith(guild):
         logging.info("Monolith verification button confirmed on official Discord panel")
     except (discord.HTTPException, LinkUnavailable):
         logging.warning("Monolith verification panel unavailable")
+    if uses_monolith_api(guild):
+        try:
+            admin = await ensure_monolith_key(guild)
+            # Read only the key administrator's link to check the full integration.
+            # No account details or credentials are written to logs.
+            if admin:
+                account = await api_account(guild, admin)
+                logging.info("Florida Monolith lookup: %s", "Roblox profile confirmed" if account else "no link found")
+        except MonolithUnavailable as exc:
+            logging.warning("Florida Monolith check: %s", exc)
+        except (aiohttp.ClientError, TimeoutError, ValueError, KeyError) as exc:
+            logging.warning("Florida Monolith check failed (%s)", type(exc).__name__)
+        return
     if not guild.me.guild_permissions.view_audit_log:
         return
     try:
@@ -1333,6 +1433,8 @@ def monolith_username(nickname):
 
 
 async def linked_account(guild, user_id):
+    if uses_monolith_api(guild):
+        return await api_account(guild, user_id)
     # Monolith manages the Verified role. Confirm its Discord evidence before syncing.
     # A role or a self-edited nickname alone is not ownership evidence.
     app_id = monolith_app(guild)
@@ -1415,7 +1517,7 @@ async def wait_for_monolith(guild, member, original, wake):
     pair = (guild.id, member.id)
     age = max(0, (discord.utils.utcnow() - original.created_at).total_seconds())
     end = asyncio.get_running_loop().time() + max(0, VERIFY_WINDOW - age)
-    delay = 1
+    delay = 15 if uses_monolith_api(guild) else 1
     try:
         while not bot.is_closed():
             remaining = end - asyncio.get_running_loop().time()
@@ -1550,6 +1652,19 @@ async def begin_verification(i):
     verifying.add(i.user.id)
     try:
         await i.response.send_message("Check your direct messages from Florida Operations for the next step.", ephemeral=True)
+        if uses_monolith_api(i.guild):
+            try:
+                account = await linked_account(i.guild, i.user.id)
+            except (ValueError, aiohttp.ClientError, TimeoutError):
+                account = None
+            if account:
+                previous = verification_jobs.pop((i.guild.id, i.user.id), None)
+                if previous:
+                    previous[0].cancel()
+                await i.user.send(view=confirmation_view(i.guild, i.user.id, account),
+                                  files=art_files(cfg().verification, cfg().footer),
+                                  nonce=f"verify{i.id}"[-25:], allowed_mentions=discord.AllowedMentions.none())
+                return
         original = await send_link_instructions(i.guild, i.user)
         start_monolith_watch(i.guild, i.user, original)
     except LinkUnavailable:
@@ -1572,7 +1687,15 @@ async def apply_verified(member, account):
             and verified.is_assignable() and unverified.is_assignable()):
         return "Staff need to check Manage Roles and the bot's role position. Please try again once that is fixed."
     if not member.get_role(cfg().verified):
-        return "The Verified role is no longer present. Please complete Monolith verification again."
+        if not uses_monolith_api(guild):
+            return "The Verified role is no longer present. Please complete Monolith verification again."
+        # The confirmation handler re-reads the member's live Monolith link and
+        # checks its Roblox ID against the private button before reaching here.
+        p = verified.permissions
+        if (verified.is_default() or p.administrator or p.manage_guild or p.manage_roles
+                or p.ban_members or p.kick_members or p.moderate_members):
+            return "Staff need to configure a non-moderator Verified role in !setup."
+        await member.add_roles(verified, reason="Confirmed Monolith account in DM")
     if member.get_role(cfg().unverified):
         await member.remove_roles(unverified, reason="Confirmed Monolith account in DM")
     if member.nick != account["name"]:
@@ -1584,6 +1707,8 @@ async def apply_verified(member, account):
 
 
 async def monolith_status(guild, user_id):
+    if uses_monolith_api(guild):
+        return "Monolith hasn’t linked a Roblox account yet. Finish verification on the official panel, then select **Check Status**."
     member = await guild.fetch_member(user_id)
     if not member.get_role(cfg().verified):
         return "**Waiting for Monolith.** Monolith hasn't applied the Verified Member role in this server. Complete the server's Monolith verification and select **Check Status**."
