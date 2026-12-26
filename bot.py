@@ -716,7 +716,7 @@ DASH_LOGO = "<:Palm_Beach_Logo:1585139865035481280>"
 
 
 def dashboard_heading(title):
-    return f"## {cfg().logo}  {title}"
+    return f"## {cfg().icons.get('logo') or cfg().logo}  {title}"
 
 
 def dashboard_view():
@@ -743,9 +743,10 @@ def dashboard_page(key):
     ui = discord.ui
     card = ui.Container()
     art = [cfg().footer]
-    if key == "discord":
+    if key == "discord" or cfg().primary:
         art.insert(0, cfg().rules)
         card.add_item(gallery(art_url(cfg().rules)))
+    if key == "discord":
         title = "Discord Regulations"
         intro = "These rules apply to all Florida State Roleplay communications. Violations may result in moderation. Rules may change at any time."
         rules = DISCORD_RULES
@@ -793,6 +794,10 @@ icons = {}
 
 def match_icons(guild):
     usable = {emoji.name.casefold(): emoji for emoji in guild.emojis if emoji.is_usable()}
+    if cfg().primary:
+        names = sorted(usable)
+        for start in range(0, len(names), 30):
+            logging.info("Main emoji inventory: %s", ", ".join(names[start:start+30]))
     cfg().icons.clear()
     for key, aliases in ICON_NAMES.items():
         for alias in aliases:
@@ -1217,11 +1222,12 @@ def ticket_name(kind, username, user_id):
 
 def assistance_view(url="attachment://" + BANNER_NAME):
     ui = discord.ui
-    control = ui.Button(label=cfg().button, style=discord.ButtonStyle.secondary, emoji=cfg().mailbox,
+    mailbox = cfg().icons.get("mailbox") or cfg().mailbox
+    control = ui.Button(label=cfg().button, style=discord.ButtonStyle.secondary, emoji=mailbox,
                         custom_id=f"flmenu:open:{cfg().staff}:{cfg().category}")
     card = ui.Container(
         gallery(url),
-        ui.TextDisplay(f"## {cfg().mailbox}  {cfg().title}"),
+        ui.TextDisplay(f"## {mailbox}  {cfg().title}"),
         ui.Separator(),
         ui.Section("**Need help?**\n" + cfg().description,
                    accessory=control),
@@ -1256,6 +1262,48 @@ class LinkUnavailable(Exception):
 MONOLITH_APP_ID = 1535138711816118333
 FLORIDA_GUILD_ID = 1036752281858744410
 MAIN_GUILD_ID = 1397714170157338667
+MAIN_ART_CHANNEL = 1584699010256740542
+MAIN_IMAGES = {
+    "footer": 1586257551694237819,
+    "verification": 1586257599286878219,
+    "assistance": 1586257640961609852,
+    "dashboard": 1586257683508625563,
+    "rules": 1586257733307343069,
+    "notifications": 1586257809761247232,
+    "transcript": 1586257831211049052,
+}
+MAIN_ART = {slot: f"guild:{MAIN_GUILD_ID}:default:{image_id}"
+            for slot, image_id in MAIN_IMAGES.items()}
+
+
+async def load_main_artwork(guild):
+    # Resolve the original uploads by immutable attachment ID on every cold start.
+    wanted = {aid: slot for slot, aid in MAIN_IMAGES.items() if MAIN_ART[slot] not in artwork}
+    if not wanted:
+        return
+    room = guild.get_channel(MAIN_ART_CHANNEL)
+    if room and room.permissions_for(guild.me).read_message_history:
+        try:
+            async for post in room.history(limit=100, around=discord.Object(id=MAIN_IMAGES["dashboard"])):
+                for image in post.attachments:
+                    if image.id not in wanted or image.size > 8_000_000:
+                        continue
+                    slot = wanted[image.id]
+                    try:
+                        data = await image.read()
+                        ext = server_setup.file_type(data)
+                        artwork[MAIN_ART[slot]] = (f"tlh-{slot}-{image.id}.{ext}", data)
+                        del wanted[image.id]
+                    except (discord.HTTPException, aiohttp.ClientError, TimeoutError, ValueError) as exc:
+                        logging.warning("Main image %s failed (%s)", slot, type(exc).__name__)
+                if not wanted:
+                    break
+        except discord.HTTPException as exc:
+            logging.warning("Main artwork history failed (%s)", exc.status)
+    logging.info("Main artwork ready %d/%d, channel=%s missing=%s",
+                 len(MAIN_IMAGES)-len(wanted), len(MAIN_IMAGES), bool(room), list(wanted.values()))
+
+
 MAIN_MEMBER = 1586127696994373782
 MAIN_WELCOME = 1586127760869429389
 MAIN_TICKETS = 1586127728413900872
@@ -2144,6 +2192,7 @@ def default_settings(guild):
     primary = main_server(guild)
     fl = fl and not primary
     brand = "Florida State Roleplay" if fl else guild.name[:80]
+    images = MAIN_ART if primary else {}
     teams = MAIN_TEAMS if primary else TEAMS
     return SimpleNamespace(
         primary=primary, join_role=MAIN_MEMBER if primary else 0,
@@ -2163,10 +2212,11 @@ def default_settings(guild):
         description="Ask a question, submit a report, appeal a decision, or claim a purchase.",
         dashboard_text=("Review the **Discord Rules** and **In-Game Rules**, check your eligibility for the **Whitelisted Group**, or choose your pings under **Notifications**."
                         if fl else "Review the server rules before participating. Use the menu below to get started."),
-        forms=FORMS.copy(), slugs=CHANNEL_NAMES.copy(), assistance=BANNER_URL if fl else None,
-        transcript=TRANSCRIPT_TOP if fl else None, footer=FOOTER if fl else None,
-        dashboard=DASHBOARD_TOP if fl else None, rules=REGULATIONS_TOP if fl else None,
-        verification=VERIFY_BANNER if fl else None, notifications=NOTIFICATIONS_TOP if fl else None)
+        forms=FORMS.copy(), slugs=CHANNEL_NAMES.copy(), assistance=BANNER_URL if fl else images.get("assistance"),
+        transcript=TRANSCRIPT_TOP if fl else images.get("transcript"), footer=FOOTER if fl else images.get("footer"),
+        dashboard=DASHBOARD_TOP if fl else images.get("dashboard"), rules=REGULATIONS_TOP if fl else images.get("rules"),
+        verification=VERIFY_BANNER if fl else images.get("verification"),
+        notifications=NOTIFICATIONS_TOP if fl else images.get("notifications"))
 
 
 server_setup.register(bot, default_settings, artwork)
@@ -2194,6 +2244,7 @@ async def on_guild_join(guild):
     match_icons(guild)
     if main_server(guild):
         logging.info("Main Discord server connected")
+        await load_main_artwork(guild)
         check_main_settings(guild)
         await check_monolith(guild)
 
@@ -2241,6 +2292,9 @@ async def on_ready():
     bind(g)
     if g:
         check_main_settings(g)
+        await load_main_artwork(g)
+        logging.info("Main notification roles configured=%d, candidates=%s", len(cfg().pings),
+                     [r.name for r in g.roles if re.search(r"ping|notify|announcement|giveaway|shout|session", r.name, re.I)])
     await check_monolith(g or discord.Object(id=MAIN_GUILD_ID))
     if g:
         for rid in (cfg().verified, cfg().unverified):
@@ -2248,7 +2302,6 @@ async def on_ready():
             logging.info("Verification role %s available: %s, manageable: %s", rid, bool(role), bool(role and role.is_assignable() and g.me.guild_permissions.manage_roles))
         room = g.get_channel(cfg().welcome)
         logging.info("Welcome channel writable: %s, verification channel: %s, join events: %s, nicknames: %s", bool(room and room.permissions_for(g.me).send_messages), bool(verification_channel(g)), bot.intents.members, g.me.guild_permissions.manage_nicknames)
-        match_icons(g)
         dest = log_channel(g)
         logging.info("Transcript destination ready: %s", bool(dest))
         if dest:
