@@ -1289,7 +1289,19 @@ async def monolith_read(path):
                 raise MonolithUnavailable("rate limit")
             if response.status in (401, 403):
                 _mono_retry = now + 300
-                raise MonolithUnavailable(f"access denied HTTP {response.status}")
+                # Log only documented error names. Never include the body or key.
+                reason = "non-JSON refusal"
+                if response.content_type == "application/json":
+                    detail = await response.json()
+                    code = detail.get("error") if isinstance(detail, dict) else None
+                    reason = code if isinstance(code, str) and code in {
+                        "no_access", "creator_not_admin", "bad_key", "key_paused",
+                        "subscription_ended", "server_unavailable", "refused",
+                        "too_many_bad_keys", "key_in_address"
+                    } else "other JSON refusal"
+                elif response.headers.get("cf-mitigated") == "challenge":
+                    reason = "Cloudflare challenge"
+                raise MonolithUnavailable(f"access denied HTTP {response.status} ({reason})")
             if response.status not in (200, 404):
                 raise MonolithUnavailable(f"HTTP {response.status}")
             body = await response.json()
