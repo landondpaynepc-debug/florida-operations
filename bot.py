@@ -2067,7 +2067,13 @@ def old_transcript(message):
 
 async def restore_transcript_card(message, record, destination):
     owner, title, summary, file = record
-    data = await file.media.read()
+    # Nested V2 file components can lack the discord.py connection state.
+    # Only fetch a Discord-hosted attachment from this exact channel.
+    source = urlsplit(file.media.url)
+    if (source.scheme != "https" or source.netloc != "cdn.discordapp.com"
+            or source.path != f"/attachments/{message.channel.id}/{file.media.attachment_id}/{file.name}"):
+        raise ValueError("Unexpected file location")
+    data = await bot.http.get_from_cdn(file.media.url)
     if not data or len(data) != file.size:
         raise ValueError("Incomplete transcript")
     # Use only this message's own file, even when editing a matching DM.
