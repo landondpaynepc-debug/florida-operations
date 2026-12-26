@@ -674,6 +674,7 @@ LEGACY_DASH_MENU = "florida:dashboard:menu"
 WHITELIST_GROUP = "845446562"
 WHITELIST_URL = f"https://www.roblox.com/communities/{WHITELIST_GROUP}/Florida-State-Roleplay-Whitelisted-Team#!/about"
 WHITELIST_ROLES = {1584365867360059493, 1584365939980509184, 1584365993277259786}
+MAIN_WHITELIST_ROLES = {1586127691592241344, 1586127694599553215, 1586127689549357090}
 WHITELIST_TOP = DASHBOARD_TOP
 WHITELIST_ACCEPT = "florida:whitelist:"
 accepting = set()
@@ -684,8 +685,9 @@ DASH_OPTIONS = (
     ("notifications", "Notifications", "Choose which pings you receive."),
 )
 # Bump the version when adding options so older workers ignore the new menu.
-DASH_MENU = "florida:dashboard:menu:v4"
-DASH_MENU_IDS = {LEGACY_DASH_MENU, "florida:dashboard:menu:v2", "florida:dashboard:menu:v3", DASH_MENU}
+DASH_MENU = "florida:dashboard:menu:v5"
+DASH_MENU_IDS = {LEGACY_DASH_MENU, "florida:dashboard:menu:v2", "florida:dashboard:menu:v3",
+                 "florida:dashboard:menu:v4", DASH_MENU}
 
 DISCORD_RULES = (
     ("Nicknames", "Use your Roblox username as your Discord nickname. Department members must put their callsign first, as in \u0060[callsign] | [Roblox username]\u0060."),
@@ -808,6 +810,7 @@ MAIN_ICONS = {
     "transcript": ("whitefolder", "paper"), "discord": ("book",),
     "game": ("controller", "game"), "notifications": ("notificationbell", "bell"),
     "news": ("pc_news", "announcement"), "session": ("game", "robloxlogo"),
+    "group": ("robloxlogo", "roblox"), "qualified": ("check_white",), "ineligible": ("cross_white",),
     "question": ("questionmark", "info"), "report": ("warn", "handcuffs"),
     "appeal": ("signature", "paper"), "purchase": ("shoppingbag", "robux"),
     "claim": ("check_white",), "close": ("cross_white",),
@@ -871,7 +874,7 @@ changing_notifications = set()
 
 
 def can_assign_ping(role):
-    if not role or role.id not in cfg().pings or not role.is_assignable():
+    if not role or role.id in cfg().protected or role.id not in cfg().pings or not role.is_assignable():
         return False
     p = role.permissions
     return (role.guild.me.guild_permissions.manage_roles
@@ -991,15 +994,13 @@ async def refresh_notification_menu(guild):
 
 
 def eligible_roles(member):
-    if not cfg().florida:
-        return []
-    return [role for role in member.roles if role.id in WHITELIST_ROLES]
+    return [role for role in member.roles if role.id in cfg().whitelist_roles]
 
 
 def whitelist_view(member, account, notice="", accepted=False, retry=False):
     ui = discord.ui
     roles = eligible_roles(member)
-    available = [role.mention for role in member.guild.roles if role.id in WHITELIST_ROLES]
+    available = [role.mention for role in member.guild.roles if role.id in cfg().whitelist_roles]
     yes = cfg().icons.get("qualified") or "✅"
     no = cfg().icons.get("ineligible") or "❌"
     status = (f"{yes}  **Qualified** · {roles[-1].mention}" if roles
@@ -1017,20 +1018,23 @@ def whitelist_view(member, account, notice="", accepted=False, retry=False):
     steps = ("1. Select **Join Group** and request to join with your linked Roblox account.\n"
              "2. Return here and select **Accept Me**.\n"
              "-# You need a pending request before you can be accepted.")
-    if not os.getenv("ROBLOX_API_KEY"):
+    verified = bool(member.get_role(cfg().verified))
+    if account and not verified:
+        status += f"\n{no}  **Verification required** · Complete verification in this server."
+    if not os.getenv("ROBLOX_API_KEY") or retry:
         steps = ("1. Select **Join Group** and request to join with your linked Roblox account.\n"
-                 "2. Open an Assistance ticket for staff review.\n"
-                 "-# Automatic approval is currently offline.")
-    enabled = bool(os.getenv("ROBLOX_API_KEY") and roles and uid and not accepted)
+                 "2. Open an **Assistance** ticket for staff review.\n"
+                 "-# Automatic approval is unavailable while verification or group access is offline.")
+    enabled = bool(os.getenv("ROBLOX_API_KEY") and roles and uid and verified and not accepted)
     row.add_item(ui.Button(label="Accepted" if accepted else "Accept Me", emoji=cfg().icons.get("qualified"),
                            style=discord.ButtonStyle.secondary, disabled=not enabled,
                            custom_id=f"{WHITELIST_ACCEPT}{member.id}:{uid}:{WHITELIST_GROUP}"))
     if retry:
-        row.add_item(ui.Button(label="Check Status", style=discord.ButtonStyle.secondary,
+        row.add_item(ui.Button(label="Check Status", emoji=cfg().icons.get("status"), style=discord.ButtonStyle.secondary,
                                custom_id=f"{WHITELIST_ACCEPT}{member.id}:retry"))
     card = ui.Container(
         gallery(art_url(cfg().whitelist)),
-        ui.TextDisplay(dashboard_heading("Whitelisted Roblox Group")),
+        ui.TextDisplay(dashboard_heading("Whitelisted Roblox Group", "group")),
         ui.TextDisplay(f"{cfg().icons.get('group') or ''} **Who qualifies**\n"
                        "-# You need one of these server roles\n" + (" · ".join(available) or "Staff are setting up eligible roles.")),
         ui.Separator(),
@@ -1111,7 +1115,7 @@ async def approve_pending(member, uid):
 
 
 async def whitelist_action(i, key=None):
-    if not cfg().florida:
+    if not cfg().whitelist_roles:
         return await i.response.send_message("Whitelisting is not enabled for this server.", ephemeral=True)
     if key and (not i.message.flags.ephemeral or not key.startswith(f"{WHITELIST_ACCEPT}{i.user.id}:")):
         return await i.response.send_message("Open Whitelisted Group from your dashboard.", ephemeral=True)
@@ -1131,13 +1135,13 @@ async def whitelist_action(i, key=None):
                 if approving:
                     member = await i.guild.fetch_member(i.user.id)
                 account = await linked_account(i.guild, i.user.id)
-                if approving and account and eligible_roles(member):
+                if approving and account and eligible_roles(member) and member.get_role(cfg().verified):
                     uid = int(account["id"])
                     if key != f"{WHITELIST_ACCEPT}{member.id}:{uid}:{WHITELIST_GROUP}":
                         notice = "Your account or group changed. Review your details before trying again."
                     elif os.getenv("ROBLOX_API_KEY"):
                         notice, accepted = await approve_pending(member, uid)
-        except (discord.HTTPException, aiohttp.ClientError, TimeoutError, ValueError, KeyError, TypeError) as exc:
+        except (discord.HTTPException, aiohttp.ClientError, TimeoutError, ValueError, KeyError, TypeError, LinkUnavailable) as exc:
             logging.warning("Whitelist status unavailable (%s)", type(exc).__name__)
             retry = not account
             if approving:
@@ -1998,8 +2002,8 @@ async def refresh_main_panels(guild):
                     current = str([item.to_dict() for item in msg.components])
                     expected = str(view.to_components())
                     filenames = [artwork[source][0] for source in sources]
-                    menu_ready = slot != "dashboard" or all(
-                        key in current and label in current for key, label, _ in cfg().options)
+                    menu_ready = slot != "dashboard" or (DASH_MENU in current and all(
+                        key in current and label in current for key, label, _ in cfg().options))
                     if (menu_ready and all(name in current for name in filenames) and
                             all(str(e.id) in current for e in cfg().icons.values() if str(e.id) in expected)):
                         logging.info("Main panel %s already current", slot)
@@ -2009,6 +2013,9 @@ async def refresh_main_panels(guild):
                         posted = str([item.to_dict() for item in result.components])
                         logging.info("Main panel %s updated in place, artwork confirmed=%s",
                                      slot, all(name in posted for name in filenames))
+                        if slot == "dashboard":
+                            logging.info("Main panel dashboard options confirmed=%s",
+                                         [label for _, label, _ in cfg().options if label in posted])
                     break
                 else:
                     logging.info("Main panel %s has no existing post", slot)
@@ -2433,6 +2440,7 @@ def default_settings(guild):
     fl = fl and not primary
     brand = "Florida State Roleplay" if fl else guild.name[:80]
     images = MAIN_ART if primary else {}
+    whitelist_roles = MAIN_WHITELIST_ROLES if primary else WHITELIST_ROLES if fl else set()
     teams = MAIN_TEAMS if primary else TEAMS
     return SimpleNamespace(
         primary=primary, join_role=MAIN_MEMBER if primary else 0,
@@ -2446,11 +2454,12 @@ def default_settings(guild):
         verify_channel=MAIN_VERIFICATION if primary else 0,
         verified=MAIN_VERIFIED if primary else VERIFIED_ID if fl else 0,
         unverified=MAIN_UNVERIFIED if primary else UNVERIFIED_ID if fl else 0,
-        pings=tuple(MAIN_PINGS) if primary else PING_ROLES if fl else (), protected=WHITELIST_ROLES if fl else {MAIN_MEMBER} if primary else set(),
+        pings=tuple(MAIN_PINGS) if primary else PING_ROLES if fl else (),
+        whitelist_roles=whitelist_roles, protected=whitelist_roles | ({MAIN_MEMBER} if primary else set()),
         logo=DASH_LOGO if fl else "📋", mailbox=MAILBOX if fl else "📬",
         title="Support & Assistance", button="Open",
         description="Ask a question, submit a report, appeal a decision, or claim a purchase.",
-        dashboard_text=("Review the **Discord Rules** and **In-Game Rules**, or select **Notifications** to manage your news and session pings."
+        dashboard_text=("Review the **Discord Rules** and **In-Game Rules**, check your eligibility for the **Whitelisted Group**, or manage news and session pings under **Notifications**."
                         if primary else "Review the **Discord Rules** and **In-Game Rules**, check your eligibility for the **Whitelisted Group**, or choose your pings under **Notifications**."
                         if fl else "Review the server rules before participating. Use the menu below to get started."),
         forms=FORMS.copy(), slugs=CHANNEL_NAMES.copy(), assistance=BANNER_URL if fl else images.get("assistance"),
@@ -2497,6 +2506,8 @@ async def on_guild_remove(guild):
 
 
 def check_main_settings(guild):
+    logging.info("Main whitelist roles found=%d/%d", sum(bool(guild.get_role(r)) for r in cfg().whitelist_roles),
+                 len(cfg().whitelist_roles))
     member = guild.get_role(MAIN_MEMBER)
     room = guild.get_channel(MAIN_WELCOME)
     perms = guild.me.guild_permissions
@@ -2552,8 +2563,10 @@ async def on_ready():
                 logging.warning("Main transcript checks: private=%s view=%s send=%s files=%s embeds=%s",
                                 not target.permissions_for(g.default_role).view_channel, perms.view_channel,
                                 perms.send_messages, perms.attach_files, perms.embed_links)
+    if any(default_settings(server).whitelist_roles for server in bot.guilds):
+        await check_whitelist_access()
     if any(default_settings(server).florida for server in bot.guilds):
-        await asyncio.gather(check_whitelist_access(), get_banner(), load_artwork("verification", VERIFY_BANNER),
+        await asyncio.gather(get_banner(), load_artwork("verification", VERIFY_BANNER),
                              load_artwork("ticket-footer", FOOTER),
                              load_discord_artwork("notifications", NOTIFICATIONS_TOP, 1585385020166639838),
                              load_discord_artwork("transcript-banner", TRANSCRIPT_TOP, 1586079388225511614),
