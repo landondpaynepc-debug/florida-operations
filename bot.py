@@ -1382,11 +1382,12 @@ async def monolith_panel_url(guild):
 
 
 async def check_monolith(guild):
-    try:
-        await monolith_panel_url(guild)
-        logging.info("Monolith verification button confirmed on official Discord panel")
-    except (discord.HTTPException, LinkUnavailable):
-        logging.warning("Monolith verification panel unavailable")
+    if isinstance(guild, discord.Guild):
+        try:
+            await monolith_panel_url(guild)
+            logging.info("Monolith verification button confirmed on official Discord panel")
+        except (discord.HTTPException, LinkUnavailable):
+            logging.warning("Monolith verification panel unavailable")
     if uses_monolith_api(guild):
         try:
             admin = await ensure_monolith_key(guild)
@@ -1400,7 +1401,7 @@ async def check_monolith(guild):
         except (aiohttp.ClientError, TimeoutError, ValueError, KeyError) as exc:
             logging.warning("Florida Monolith check failed (%s)", type(exc).__name__)
         return
-    if not guild.me.guild_permissions.view_audit_log:
+    if not isinstance(guild, discord.Guild) or not guild.me.guild_permissions.view_audit_log:
         return
     try:
         nick = grants = supported = False
@@ -2103,7 +2104,7 @@ async def on_interaction(i):
 
 def default_settings(guild):
     # Snowflakes are unique to a server. Do not inherit Florida's roles or branding elsewhere.
-    fl = guild is None or bool(guild.get_role(STAFF_ID) or guild.get_channel(CATEGORY_ID)
+    fl = guild is None or guild.id == FLORIDA_GUILD_ID or bool(guild.get_role(STAFF_ID) or guild.get_channel(CATEGORY_ID)
                                or guild.get_role(VERIFIED_ID))
     brand = "Florida State Roleplay" if fl else guild.name[:80]
     return SimpleNamespace(
@@ -2147,6 +2148,9 @@ async def on_guild_join(guild):
     await server_setup.load(guild)
     bind(guild)
     match_icons(guild)
+    if guild.id == FLORIDA_GUILD_ID:
+        logging.info("Florida Discord server connected")
+        await check_monolith(guild)
 
 
 @bot.event
@@ -2169,10 +2173,11 @@ async def on_ready():
     logging.info("Discord connected as %s",bot.user)
     logo = bot.get_emoji(1585139865035481280)
     logging.info("Dashboard emoji available in bot cache: %s", bool(logo and logo.is_usable()))
-    category = bot.get_channel(CATEGORY_ID)
-    if category:
-        bind(category.guild)
-        g = category.guild
+    g = bot.get_guild(FLORIDA_GUILD_ID)
+    logging.info("Florida Discord server connected=%s, bot application ID=%s", bool(g), bot.user.id)
+    bind(g)
+    await check_monolith(g or discord.Object(id=FLORIDA_GUILD_ID))
+    if g:
         logging.info("Whitelist setup: group=%s key=%s eligible roles=%d/%d",
                      bool(WHITELIST_GROUP), bool(os.getenv("ROBLOX_API_KEY")),
                      sum(g.get_role(rid) is not None for rid in WHITELIST_ROLES), len(WHITELIST_ROLES))
@@ -2181,8 +2186,8 @@ async def on_ready():
             logging.info("Verification role %s available: %s, manageable: %s", rid, bool(role), bool(role and role.is_assignable() and g.me.guild_permissions.manage_roles))
         room = g.get_channel(cfg().welcome)
         logging.info("Welcome channel writable: %s, verification channel: %s, join events: %s, nicknames: %s", bool(room and room.permissions_for(g.me).send_messages), bool(verification_channel(g)), bot.intents.members, g.me.guild_permissions.manage_nicknames)
-        match_icons(category.guild)
-        dest = log_channel(category.guild)
+        match_icons(g)
+        dest = log_channel(g)
         logging.info("Transcript destination ready: %s", bool(dest))
         if dest:
             logging.info("Transcript visible to everyone: %s", dest.permissions_for(dest.guild.default_role).view_channel)
@@ -2194,16 +2199,15 @@ async def on_ready():
                          load_artwork("dashboard", DASHBOARD_TOP),
                          load_artwork("discord-regulations", REGULATIONS_TOP))
 
-    if category:
+    if g:
         for rid in cfg().pings:
-            role = category.guild.get_role(rid)
+            role = g.get_role(rid)
             logging.info("Notification role %s (%s) assignable: %s", rid, role.name if role else "missing", can_assign_ping(role))
-        await refresh_verify_panel(category.guild)
-        await refresh_notification_menu(category.guild)
-        await refresh_ticket_buttons(category.guild)
-        await check_monolith(category.guild)
+        await refresh_verify_panel(g)
+        await refresh_notification_menu(g)
+        await refresh_ticket_buttons(g)
 
-    if category and dest and dest.permissions_for(dest.guild.me).read_message_history:
+    if g and dest and dest.permissions_for(dest.guild.me).read_message_history:
         # Check the representation returned by Discord without downloading transcript contents.
         try:
             async for msg in dest.history(limit=5):
