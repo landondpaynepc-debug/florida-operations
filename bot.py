@@ -1255,6 +1255,11 @@ class LinkUnavailable(Exception):
 
 MONOLITH_APP_ID = 1535138711816118333
 FLORIDA_GUILD_ID = 1036752281858744410
+MAIN_GUILD_ID = 1397714170157338667
+MAIN_MEMBER = 1586127696994373782
+MAIN_WELCOME = 1586127760869429389
+MAIN_TEAMS = ((1586127681148420268, "Staff"), (1586127673414000754, "High Rank"),
+              (1586127646289428480, "Senior High Rank"))
 MONOLITH_API = "https://config.monolithtech.cc/api/v1"
 _mono_key = os.getenv("MONOLITH_API_KEY", "").strip()
 _mono_requests = deque()
@@ -1268,7 +1273,7 @@ class MonolithUnavailable(ValueError):
 
 
 def uses_monolith_api(guild):
-    return bool(_mono_key) and guild.id == FLORIDA_GUILD_ID
+    return bool(_mono_key) and guild.id == MAIN_GUILD_ID
 
 
 async def monolith_read(path):
@@ -1324,14 +1329,14 @@ async def ensure_monolith_key(guild):
             return
         info = await monolith_read("me")
         server, access = info.get("server"), info.get("access")
-        if not isinstance(server, dict) or str(server.get("id")) != str(FLORIDA_GUILD_ID):
+        if not isinstance(server, dict) or str(server.get("id")) != str(MAIN_GUILD_ID):
             _mono_retry = asyncio.get_running_loop().time() + 300
             raise MonolithUnavailable("key belongs to another server")
         if not isinstance(access, dict) or access.get("links") not in ("read", "write"):
             _mono_retry = asyncio.get_running_loop().time() + 300
             raise MonolithUnavailable("Account links Read permission missing")
         _mono_ready = True
-        logging.info("Monolith API authenticated for Florida only. Account links read access confirmed")
+        logging.info("Monolith API authenticated for main server. Account links read access confirmed")
         acting_as = info.get("acting_as")
         if isinstance(acting_as, dict) and str(acting_as.get("user_id")).isdecimal():
             return int(acting_as["user_id"])
@@ -1407,11 +1412,11 @@ async def check_monolith(guild):
             # No account details or credentials are written to logs.
             if admin:
                 account = await api_account(guild, admin)
-                logging.info("Florida Monolith lookup: %s", "Roblox profile confirmed" if account else "no link found")
+                logging.info("Main Monolith lookup: %s", "Roblox profile confirmed" if account else "no link found")
         except MonolithUnavailable as exc:
-            logging.warning("Florida Monolith check: %s", exc)
+            logging.warning("Main Monolith check: %s", exc)
         except (aiohttp.ClientError, TimeoutError, ValueError, KeyError) as exc:
-            logging.warning("Florida Monolith check failed (%s)", type(exc).__name__)
+            logging.warning("Main Monolith check failed (%s)", type(exc).__name__)
         return
     if not isinstance(guild, discord.Guild) or not guild.me.guild_permissions.view_audit_log:
         return
@@ -1895,6 +1900,15 @@ async def welcome_member(member):
     channel = member.guild.get_channel(cfg().welcome)
     if member.bot:
         return
+    if cfg().join_role and not member.get_role(cfg().join_role):
+        role = member.guild.get_role(cfg().join_role)
+        if role and role.is_assignable() and member.guild.me.guild_permissions.manage_roles:
+            try:
+                await member.add_roles(role, reason="Automatic member role on join")
+            except discord.HTTPException as exc:
+                logging.warning("Member role assignment failed (HTTP %s)", exc.status)
+        else:
+            logging.warning("Member role unavailable or above the bot")
     unverified = member.guild.get_role(cfg().unverified)
     if (unverified and unverified.is_assignable() and not member.get_role(cfg().verified)
             and not member.get_role(cfg().unverified)):
@@ -2114,18 +2128,29 @@ async def on_interaction(i):
         return await i.response.send_modal(CloseTicket(i.channel_id, target))
 
 
+def main_server(guild):
+    return guild is not None and (guild.id == MAIN_GUILD_ID or
+        (guild.get_role(MAIN_MEMBER) is not None and guild.get_channel(MAIN_WELCOME) is not None))
+
+
 def default_settings(guild):
     # Snowflakes are unique to a server. Do not inherit Florida's roles or branding elsewhere.
     fl = guild is None or guild.id == FLORIDA_GUILD_ID or bool(guild.get_role(STAFF_ID) or guild.get_channel(CATEGORY_ID)
                                or guild.get_role(VERIFIED_ID))
+    primary = main_server(guild)
+    fl = fl and not primary
     brand = "Florida State Roleplay" if fl else guild.name[:80]
+    teams = MAIN_TEAMS if primary else TEAMS
     return SimpleNamespace(
+        primary=primary, join_role=MAIN_MEMBER if primary else 0,
+        team_names=tuple(label for _, label in teams),
         florida=fl, locked=False, brand=brand, greeting="", icons={} if guild else icons, options=DASH_OPTIONS,
         category=CATEGORY_ID if fl else 0, transcript_channel=TRANSCRIPT_CHANNEL if fl else 0,
-        staff=STAFF_ID if fl else 0, management=TEAMS[1][0] if fl else 0, directive=TEAMS[2][0] if fl else 0,
-        welcome=WELCOME_CHANNEL if fl else 0, verify_channel=0,
+        staff=teams[0][0] if fl or primary else 0, management=teams[1][0] if fl or primary else 0,
+        directive=teams[2][0] if fl or primary else 0,
+        welcome=MAIN_WELCOME if primary else WELCOME_CHANNEL if fl else 0, verify_channel=0,
         verified=VERIFIED_ID if fl else 0, unverified=UNVERIFIED_ID if fl else 0,
-        pings=PING_ROLES if fl else (), protected=WHITELIST_ROLES if fl else set(),
+        pings=PING_ROLES if fl else (), protected=WHITELIST_ROLES if fl else {MAIN_MEMBER} if primary else set(),
         logo=DASH_LOGO if fl else "📋", mailbox=MAILBOX if fl else "📬",
         title="Support & Assistance", button="Open",
         description="Ask a question, submit a report, appeal a decision, or claim a purchase.",
@@ -2160,8 +2185,9 @@ async def on_guild_join(guild):
     await server_setup.load(guild)
     bind(guild)
     match_icons(guild)
-    if guild.id == FLORIDA_GUILD_ID:
-        logging.info("Florida Discord server connected")
+    if main_server(guild):
+        logging.info("Main Discord server connected")
+        check_main_settings(guild)
         await check_monolith(guild)
 
 
@@ -2169,6 +2195,25 @@ async def on_guild_join(guild):
 async def on_guild_remove(guild):
     server_setup.forget(guild.id)
 
+
+
+def check_main_settings(guild):
+    member = guild.get_role(MAIN_MEMBER)
+    room = guild.get_channel(MAIN_WELCOME)
+    perms = guild.me.guild_permissions
+    logging.info("Main server %s: welcome=%s join_role=%s assignable=%s team_roles=%s ticket_access=%s",
+                 guild.id, bool(room and room.permissions_for(guild.me).send_messages), bool(member),
+                 bool(member and member.is_assignable() and perms.manage_roles),
+                 [bool(guild.get_role(rid)) for rid, _ in MAIN_TEAMS], perms.manage_channels and perms.manage_roles)
+    logging.info("Main routing: category=%s logs=%s welcome=%s teams=%s", cfg().category,
+                 cfg().transcript_channel, cfg().welcome, cfg().teams)
+    logging.info("Main commands ready=%s", all(bot.get_command(cmd) for cmd in
+                 ("ticketpanel", "dashboard", "verify", "say", "escalate", "deescalate",
+                  "setup", "globalban", "unglobalban")))
+    for item in [*guild.channels, *guild.roles]:
+        name = re.sub("[^a-z ]", "", item.name.lower()).strip()
+        if re.search("ticket|assist|transcript|verif|support|member|dashboard", name):
+            logging.info("Main routing candidate %s %s %s", type(item).__name__, item.id, name[:60])
 
 
 @bot.event
@@ -2185,10 +2230,12 @@ async def on_ready():
     logging.info("Discord connected as %s",bot.user)
     logo = bot.get_emoji(1585139865035481280)
     logging.info("Dashboard emoji available in bot cache: %s", bool(logo and logo.is_usable()))
-    g = bot.get_guild(FLORIDA_GUILD_ID)
-    logging.info("Florida Discord server connected=%s, bot application ID=%s", bool(g), bot.user.id)
+    g = next((server for server in bot.guilds if server.get_channel(MAIN_WELCOME)), None) or bot.get_guild(MAIN_GUILD_ID)
+    logging.info("Main Discord server connected=%s, bot application ID=%s", bool(g), bot.user.id)
     bind(g)
-    await check_monolith(g or discord.Object(id=FLORIDA_GUILD_ID))
+    if g:
+        check_main_settings(g)
+    await check_monolith(g or discord.Object(id=MAIN_GUILD_ID))
     if g:
         logging.info("Whitelist setup: group=%s key=%s eligible roles=%d/%d",
                      bool(WHITELIST_GROUP), bool(os.getenv("ROBLOX_API_KEY")),
