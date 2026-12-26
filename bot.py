@@ -443,6 +443,22 @@ async def on_message(message):
     if (main_server(message.guild) and message.author.id == MONOLITH_APP_ID
             and message.channel.id == MAIN_VERIFICATION and is_monolith_panel(message)):
         official_panels[message.guild.id] = message.jump_url
+        return
+    if main_server(message.guild) and message.channel.id == MAIN_VERIFICATION:
+        # Real slash commands are interactions. A typed "/verify" is just chat.
+        if message.author.id == message.guild.me.id and not message.webhook_id:
+            return
+        if message.author.id == MONOLITH_APP_ID:
+            interaction = message.interaction if message.type == discord.MessageType.chat_input_command else None
+            if interaction and interaction.name == "verify":
+                return
+        try:
+            await message.delete()
+        except discord.NotFound:
+            pass
+        except discord.HTTPException as exc:
+            logging.warning("Verification channel cleanup failed (Discord %s)", exc.code)
+        return
     if (message.guild and not bot.intents.members and message.type == discord.MessageType.new_member
             and isinstance(message.author, discord.Member)):
         return await welcome_member(message.author)
@@ -2284,6 +2300,60 @@ def verification_channel(guild):
                  in ("verify", "verification")), None)
 
 
+def verification_permissions(room):
+    """Keep verification read-only without changing channel visibility or other permissions."""
+    guild = room.guild
+    rules = room.overwrites
+    everyone = rules.setdefault(guild.default_role, discord.PermissionOverwrite())
+    unverified = guild.get_role(MAIN_UNVERIFIED)
+    if unverified:
+        rules.setdefault(unverified, discord.PermissionOverwrite()).use_application_commands = True
+    # Keep both verification apps able to post their cards after the channel is locked.
+    for app_id in (guild.me.id, MONOLITH_APP_ID):
+        role = next((r for r in guild.roles if r.is_bot_managed() and r.tags.bot_id == app_id), None)
+        if role and not role.permissions.administrator:
+            rules.setdefault(role, discord.PermissionOverwrite()).send_messages = True
+    for target, overwrite in rules.items():
+        if target.id in (guild.me.id, MONOLITH_APP_ID) or (
+                isinstance(target, discord.Role) and target.is_bot_managed()
+                and target.tags.bot_id in (guild.me.id, MONOLITH_APP_ID)):
+            continue
+        for key in ("send_messages", "send_messages_in_threads", "create_public_threads",
+                    "create_private_threads", "use_external_apps"):
+            if overwrite is everyone or getattr(overwrite, key) is True:
+                setattr(overwrite, key, False)
+    return rules
+
+
+verification_room_lock = asyncio.Lock()
+
+
+async def enforce_verification_room(guild):
+    if not main_server(guild):
+        return
+    async with verification_room_lock:
+        try:
+            room = await guild.fetch_channel(MAIN_VERIFICATION)
+            rules = verification_permissions(room)
+            if rules != room.overwrites:
+                room = await room.edit(overwrites=rules, reason="Reserve #verification for Monolith /verify")
+            role = guild.get_role(MAIN_UNVERIFIED)
+            if role:
+                perms = room.permissions_for(role)
+                logging.info("Verification guard: visible=%s chat=%s threads=%s commands=%s cleanup=%s",
+                             perms.view_channel, perms.send_messages, perms.send_messages_in_threads,
+                             perms.use_application_commands, room.permissions_for(guild.me).manage_messages)
+        except discord.HTTPException as exc:
+            logging.warning("Verification guard failed (Discord %s)", exc.code)
+
+
+@bot.event
+async def on_guild_channel_update(before, after):
+    if (after.id == MAIN_VERIFICATION and main_server(after.guild)
+            and verification_permissions(after) != after.overwrites):
+        await enforce_verification_room(after.guild)
+
+
 async def sync_main_roles(member, *, confirmed=False):
     """The Verified role is the access gate. Member alone never proves a link."""
     guild = member.guild
@@ -3047,6 +3117,7 @@ async def on_ready():
     bind(g)
     if g:
         check_main_settings(g)
+        await enforce_verification_room(g)
         await load_main_artwork(g)
         if "verifylock" in cfg().data and not cfg().locked:
             async with server_setup._locks.setdefault(g.id, asyncio.Lock()):
