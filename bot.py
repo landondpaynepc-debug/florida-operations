@@ -56,6 +56,10 @@ def profile(name, result):
         return discord.ui.TextDisplay("**Roblox**  No confirmed Monolith profile available")
     user, extra = result
     uid = user["id"]
+    if not user.get("created"):
+        return discord.ui.TextDisplay(
+            f"**Roblox**  [@{clean(user['name'])}](https://www.roblox.com/users/{uid}/profile)\n"
+            f"ID \u0060{uid}\u0060\n-# Account linked through Monolith. Roblox profile details are unavailable.")
     joined = int(datetime.fromisoformat(user["created"].replace("Z","+00:00")).timestamp())
     stats = "   ".join(f"{label} **{data['count']:,}**" for label, data in
         zip(("Friends","Followers","Following"), extra[1:]) if isinstance(data,dict) and "count" in data)
@@ -1644,8 +1648,19 @@ async def api_account(guild, user_id):
     uid = str(record.get("roblox_id"))
     if str(record.get("discord_id")) != str(user_id) or not re.fullmatch(r"[1-9][0-9]{0,18}", uid):
         raise MonolithUnavailable("inconsistent account IDs")
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session:
-        account = await get(session, "users.roblox.com/v1/users/" + uid)
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=1.4)) as session:
+            account = await get(session, "users.roblox.com/v1/users/" + uid)
+    except (aiohttp.ClientError, TimeoutError) as exc:
+        # Monolith already authenticated this Discord-to-Roblox link. A live
+        # profile adds display details, but isn't required to confirm the ID.
+        if isinstance(exc, aiohttp.ClientResponseError) and exc.status not in (429, 500, 502, 503, 504):
+            raise
+        username = record.get("roblox_username")
+        if not isinstance(username, str) or not re.fullmatch(r"[A-Za-z0-9_]{1,20}", username):
+            raise MonolithUnavailable("no confirmed username") from exc
+        logging.info("Monolith link confirmed without optional Roblox profile data")
+        return {"id": int(uid), "name": username, "displayName": username}
     if (not isinstance(account, dict) or str(account.get("id")) != uid
             or not isinstance(account.get("name"), str) or not account["name"]
             or not account.get("displayName") or not account.get("created")):
@@ -2002,7 +2017,10 @@ def confirmation_view(guild, owner, account):
     ui = discord.ui
     view = ui.LayoutView(timeout=None)
     key = f"{guild.id}:{owner}:{account['id']}"
-    linked = f"[{clean(account['displayName'])} (@{clean(account['name'])})](https://www.roblox.com/users/{account['id']}/profile)"
+    label = f"@{clean(account['name'])}"
+    if account['displayName'] != account['name']:
+        label = f"{clean(account['displayName'])} ({label})"
+    linked = f"[{label}](https://www.roblox.com/users/{account['id']}/profile)"
     view.add_item(ui.Container(
         gallery(art_url(cfg().verification)),
         ui.TextDisplay(dashboard_heading("Confirm your Roblox account", "verification")),
