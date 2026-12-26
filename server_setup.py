@@ -40,8 +40,7 @@ def build(guild, data, previous=None):
                  "title", "description", "button", "brand", "dashboard_text", "greeting"):
         if name in data:
             setattr(s, name, data[name])
-    s.teams = tuple((rid, label) for rid, label in zip((s.staff, s.management, s.directive),
-                                                      ("Staff", "Management", "Directive Team")))
+    s.teams = tuple(zip((s.staff, s.management, s.directive), s.team_names))
     for kind, form in data.get("forms", {}).items():
         s.forms[kind] = (form["name"], form["fields"])
         s.slugs[kind] = form["slug"]
@@ -175,9 +174,10 @@ def menu(guild, note=None):
                        "Only administrators can change these settings. Each save applies to this server."),
         ui.Separator(),
         ui.TextDisplay(f"**Tickets**  {channel(s.category)}\n**Transcripts**  {channel(s.transcript_channel)}\n"
-                       f"**Staff**  {role(s.staff)}\n**Management**  {role(s.management)}\n**Directive**  {role(s.directive)}"),
+                       + "\n".join(f"**{label}**  {role(rid)}" for rid, label in s.teams)),
         ui.TextDisplay("**Request types**\n" + " · ".join(names)),
-        ui.TextDisplay(f"**Welcome**  {channel(s.welcome)}\n**Verification**  {channel(s.verify_channel)}\n"
+        ui.TextDisplay((f"**Member on join**  {role(s.join_role)}\n" if s.join_role else "") +
+                       f"**Welcome**  {channel(s.welcome)}\n**Verification**  {channel(s.verify_channel)}\n"
                        f"**Notification roles**  {len(s.pings)}  ·  **Custom banners**  {sum(bool(x) for x in s.data.get('images',{}).values())}"),
         ui.Separator(), ui.ActionRow(select),
         ui.TextDisplay("Run `!ticketpanel`, `!dashboard` or `!verify` in the destination channel to post or refresh a panel.\n"
@@ -219,8 +219,8 @@ class Editor(ui.Modal):
             choose("category", "Ticket category", discord.ChannelType.category, True)
             choose("transcript_channel", "Private transcript channel", discord.ChannelType.text, True)
             choose("staff", "Staff role", required=True)
-            choose("management", "Management role · optional")
-            choose("directive", "Directive role · optional")
+            choose("management", s.team_names[1] + " role · optional")
+            choose("directive", s.team_names[2] + " role · optional")
         elif section == "panel":
             text("title", "Heading", s.title, 70)
             text("description", "Description", s.description, 450)
@@ -313,13 +313,15 @@ class Editor(ui.Modal):
                     not (perms.view_channel and perms.send_messages and perms.attach_files and perms.embed_links)):
                 raise ValueError("Choose a private transcript channel where I can view, send, embed and attach files.")
             if new.directive and not new.management:
-                raise ValueError("Choose Management before adding a Directive role.")
+                raise ValueError(f"Choose {s.team_names[1]} before adding {s.team_names[2]}.")
             if (new.category, new.teams) != (s.category, s.teams) and any(
                     (c.topic or "").startswith("fsrp:") and c.category_id == s.category for c in guild.text_channels):
                 raise ValueError("Close existing tickets before changing their category or support roles.")
         if section == "members" and bool(new.verified) != bool(new.unverified):
             raise ValueError("Choose both verification roles, or clear both.")
         ids = [r for r in (new.staff, new.management, new.directive, new.verified, new.unverified, *new.pings) if r]
+        if new.join_role and new.join_role in ids:
+            raise ValueError("Keep the automatic member role separate from staff, verification and notification roles.")
         if len(ids) != len(set(ids)) or set(new.pings) & new.protected:
             raise ValueError("Keep staff, verification and notification roles separate. Whitelist roles cannot be self-assigned.")
         if new.transcript_channel in {new.welcome, new.verify_channel} and new.transcript_channel:
