@@ -473,6 +473,172 @@ def is_staff(member):
     return member.guild_permissions.administrator or any(member.get_role(rid) for rid, _ in cfg().teams)
 
 
+roleall_running = set()
+
+
+def resolve_bulk_role(guild, value):
+    value = value.strip()
+    if not value:
+        raise ValueError("Use `!roleall @Role`, a role ID, or the full role name.")
+    match = re.fullmatch(r"(?:<@&(\d+)>|(\d{15,20}))", value)
+    if match:
+        role = guild.get_role(int(match[1] or match[2]))
+    else:
+        name = value.removeprefix("@").casefold()
+        matches = [r for r in guild.roles if r.name.casefold() == name]
+        if len(matches) > 1:
+            raise ValueError("Several roles share that name. Mention the exact role or use its ID.")
+        role = matches[0] if matches else None
+    if not role:
+        raise ValueError("I couldn't find that role in this server. Try a role mention or ID.")
+    return role
+
+
+def check_bulk_role(guild, actor, role):
+    if not actor.guild_permissions.administrator:
+        raise ValueError("Only server administrators can use `!roleall`.")
+    if not role or role.is_default() or role.managed:
+        raise ValueError("Choose a regular server role. Discord manages @everyone and integration roles.")
+    if actor.id != guild.owner_id and actor.top_role <= role:
+        raise ValueError("Choose a role below your highest role.")
+    if not guild.me.guild_permissions.manage_roles or not role.is_assignable():
+        raise ValueError("I need Manage Roles and a position above the selected role.")
+    if not bot.intents.members:
+        raise ValueError("Enable Server Members Intent so I can retrieve the full member list.")
+    if "verifylock" in cfg().data and role.id == cfg().verified:
+        raise ValueError("Verification lock is on. The Verified role requires individual verification.")
+
+
+async def assign_server_role(guild, actor_id, role_id, permissions, message):
+    added = skipped = failed = 0
+    last_update = asyncio.get_running_loop().time()
+    reason = f"!roleall confirmed by administrator {actor_id}"
+
+    def summary():
+        return f"**{added:,}** added · **{skipped:,}** already had it · **{failed:,}** failed"
+
+    async def report(status):
+        try:
+            await message.edit(content=f"**{status}** · <@&{role_id}>\n{summary()}", view=None,
+                               allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException:
+            logging.warning("Could not update roleall progress in %s", guild.id)
+
+    try:
+        # Discord paginates this endpoint. Never rely on the gateway's partial member cache.
+        actor = await guild.fetch_member(actor_id)
+        async for member in guild.fetch_members(limit=None):
+            role = guild.get_role(role_id)
+            processed = added + skipped + failed
+            if processed and processed % 100 == 0:
+                actor = await guild.fetch_member(actor_id)
+            check_bulk_role(guild, actor, role)
+            if role.permissions.value != permissions:
+                raise ValueError("Role permissions changed. Review them before running the command again.")
+            if member.get_role(role_id):
+                skipped += 1
+            else:
+                try:
+                    await member.add_roles(role, atomic=True, reason=reason)
+                    added += 1
+                except (discord.HTTPException, OSError, TimeoutError):
+                    failed += 1
+            now = asyncio.get_running_loop().time()
+            if now - last_update >= 20:
+                await report("Assigning role")
+                last_update = now
+    except ValueError as exc:
+        return await report(f"Stopped. {exc}")
+    except (discord.DiscordException, OSError, TimeoutError) as exc:
+        logging.warning("Roleall interrupted in %s (%s)", guild.id, type(exc).__name__)
+        return await report("Stopped. Couldn't read the full member list. Run the command again to resume.")
+    await report("Role assignment finished" if not failed else "Finished with errors. Check role permissions and retry.")
+    logging.info("Roleall guild=%s role=%s actor=%s added=%d skipped=%d failed=%d",
+                 guild.id, role_id, actor_id, added, skipped, failed)
+
+
+class RoleAllConfirmation(discord.ui.View):
+    def __init__(self, ctx, role):
+        super().__init__(timeout=90)
+        self.guild_id = ctx.guild.id
+        self.actor_id = ctx.author.id
+        self.role_id = role.id
+        self.permissions = role.permissions.value
+        self.message = None
+
+    async def interaction_check(self, interaction):
+        if interaction.guild_id != self.guild_id or interaction.user.id != self.actor_id:
+            await interaction.response.send_message("Only the administrator who requested this can respond.", ephemeral=True)
+            return False
+        return True
+
+    async def on_timeout(self):
+        if self.message:
+            try:
+                await self.message.edit(content="Role assignment expired. No roles were changed.", view=None)
+            except discord.HTTPException:
+                pass
+
+    @discord.ui.button(label="Assign to Everyone", style=discord.ButtonStyle.secondary)
+    async def confirm(self, interaction, button):
+        if self.is_finished():
+            return
+        self.stop()
+        guild = interaction.guild
+        bind(guild)
+        if guild.id in roleall_running:
+            return await interaction.response.edit_message(content="Another role assignment is in progress.", view=None)
+        roleall_running.add(guild.id)
+        try:
+            await interaction.response.edit_message(content="Assigning the role to everyone, including bots…", view=None)
+            await assign_server_role(guild, self.actor_id, self.role_id, self.permissions, interaction.message)
+        finally:
+            roleall_running.discard(guild.id)
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction, button):
+        if not self.is_finished():
+            self.stop()
+            await interaction.response.edit_message(content="Cancelled. No roles were changed.", view=None)
+
+
+@bot.command()
+@commands.guild_only()
+@commands.has_guild_permissions(administrator=True)
+async def roleall(ctx, *, role: str = ""):
+    if ctx.guild.id in roleall_running:
+        return await ctx.send("A role assignment is already running in this server.", delete_after=10)
+    try:
+        target = resolve_bulk_role(ctx.guild, role)
+        check_bulk_role(ctx.guild, ctx.author, target)
+    except ValueError as exc:
+        return await ctx.send(str(exc), delete_after=15, allowed_mentions=discord.AllowedMentions.none())
+    view = RoleAllConfirmation(ctx, target)
+    count = ctx.guild.member_count
+    audience = f"all **{count:,} members**" if count else "**everyone**"
+    warning = ""
+    if target.id == cfg().unverified and "verifylock" in cfg().data:
+        warning = "\n**This will hide locked channels from everyone who receives Unverified.**"
+    elif (target.id in cfg().protected - {cfg().join_role} or target.id == cfg().verified
+          or target.id in {rid for rid, _ in cfg().teams}
+          or any(getattr(target.permissions, name) for name in
+                 ("administrator", "manage_guild", "manage_roles", "manage_channels",
+                  "manage_messages", "ban_members", "kick_members", "moderate_members"))):
+        warning = "\n**This role can grant elevated permissions or restricted access to everyone.**"
+    view.message = await ctx.send(
+        f"Assign {target.mention} to {audience} in this server, including bots?{warning}\n"
+        "Members who already have it will be skipped. This confirmation expires in 90 seconds.",
+        view=view, nonce=str(ctx.message.id), allowed_mentions=discord.AllowedMentions.none())
+
+
+@roleall.error
+async def roleall_error(ctx, error):
+    if isinstance(error, commands.MissingPermissions):
+        return await ctx.send("Only server administrators can use `!roleall`.", delete_after=8)
+    logging.error("Roleall failed (%s)", type(getattr(error, "original", error)).__name__)
+    await ctx.send("Could not start role assignment. Check my channel and role permissions.", delete_after=12)
+
+
 @bot.command()
 @commands.guild_only()
 async def say(ctx, *, message: str = ""):
@@ -2019,15 +2185,15 @@ async def sync_main_roles(member, *, confirmed=False):
 
 
 def verifylock_plan(guild, only=None):
-    """Save only the visibility bits we change. Leave private channels private."""
-    everyone = guild.default_role
-    member = guild.get_role(MAIN_MEMBER)
-    verified = guild.get_role(cfg().verified)
+    """Deny visibility only to Unverified, preserving every other overwrite."""
+    unverified = guild.get_role(cfg().unverified)
+    if not unverified:
+        return {}
     exempt = {cfg().verify_channel, cfg().welcome, cfg().transcript_channel, cfg().category}
     storage = server_setup.storage(guild)
     if storage:
         exempt.add(storage.id)
-    # Avoid locking a category that would also hide a synced welcome/verification room.
+    # Handle siblings individually when a synced category contains an exempt channel.
     special_parents = {c.category_id for c in guild.channels if c.id in exempt}
     special_parents.add(cfg().category)
     plan = {}
@@ -2035,36 +2201,10 @@ def verifylock_plan(guild, only=None):
         if (room.id in exempt or room.id in special_parents or room.category_id == cfg().category
                 or (room.category_id and room.category_id not in special_parents and room.permissions_synced)):
             continue
-        public = room.permissions_for(everyone).view_channel
-        member_access = room.overwrites_for(member).view_channel is True
-        if not public and not member_access:
-            continue
-        changes = {}
-        if not guild.me.guild_permissions.administrator and room.permissions_for(guild.me).view_channel:
-            old = room.overwrites_for(guild.me).view_channel
-            if old is None:
-                changes[str(guild.me.id)] = [None, True]
-        # Existing users may still hold the old automatic Member role. Neither
-        # that role nor an opt-in ping can bypass the Verified requirement.
-        for rid in (verified.id, MAIN_MEMBER, cfg().unverified, *cfg().pings, everyone.id):
-            role = guild.get_role(rid)
-            if not role:
-                continue
-            old = room.overwrites_for(role).view_channel
-            if rid == verified.id:
-                if old is False:
-                    continue
-                desired = True
-            elif rid in (everyone.id, cfg().unverified):
-                desired = False
-            elif old is True:
-                desired = None
-            else:
-                continue
-            if old != desired:
-                changes[str(rid)] = [old, desired]
-        if changes:
-            plan[str(room.id)] = changes
+        if room.permissions_for(unverified).view_channel:
+            old = room.overwrites_for(unverified).view_channel
+            if old is not False:
+                plan[str(room.id)] = {str(unverified.id): [old, False]}
     return plan
 
 
@@ -2088,12 +2228,35 @@ async def apply_visibility(guild, plan, undo=False):
             overwrite.view_channel = desired
             try:
                 await room.set_permissions(role, overwrite=None if overwrite.is_empty() else overwrite,
-                                           reason="Restore visibility" if undo else "Require Monolith verification")
+                                           reason="Restore visibility" if undo else "Hide channel from Unverified")
             except discord.HTTPException as exc:
                 logging.warning("Verifylock channel %s failed (Discord %s)", cid, exc.code)
                 failed.add(cid)
                 break
     return failed
+
+
+async def restore_legacy_visibility(guild):
+    # Earlier locks also changed @everyone, Member and Verified. Undo only our
+    # own recorded changes, and keep the original Unverified bits for "off".
+    data = dict(cfg().data)
+    prior = data.get("verifylock", {})
+    legacy = {}
+    keep = {}
+    for cid, changes in prior.items():
+        for rid, change in changes.items():
+            target = keep if rid == str(MAIN_UNVERIFIED) else legacy
+            target.setdefault(cid, {})[rid] = change
+    if not legacy:
+        return True
+    failed = await apply_visibility(guild, legacy, undo=True)
+    if failed:
+        logging.warning("Verifylock restoration requires review in %d channels", len(failed))
+        return False
+    data["verifylock"] = keep
+    await server_setup.save(guild, data)
+    logging.info("Verifylock restored other roles in %d channels", len(legacy))
+    return True
 
 
 @bot.event
@@ -2125,6 +2288,8 @@ async def verifylock(ctx, *, mode="on"):
     async with server_setup._locks.setdefault(guild.id, asyncio.Lock()):
         if cfg().locked:
             return await ctx.send("Restore access to operations-config before changing verification.", delete_after=15)
+        if not await restore_legacy_visibility(guild):
+            return await ctx.send("Some previous channel permissions could not be restored. Check the bot's access and retry.", delete_after=30)
         data = dict(cfg().data)
         prior = data.get("verifylock")
         undo = mode == "off"
@@ -2159,7 +2324,7 @@ async def verifylock(ctx, *, mode="on"):
             del data["verifylock"]
             await server_setup.save(guild, data)
             return await ctx.send("Verification lock is off. Previous channel visibility restored.", delete_after=15)
-        await ctx.send(f"Verification lock is on. {room.mention} remains accessible. "
+        await ctx.send(f"Channels are hidden from Unverified only. {room.mention} remains accessible. "
                        "Use `!verifylock off` to restore visibility.", delete_after=20)
 
 
@@ -2709,6 +2874,7 @@ async def on_guild_remove(guild):
 
 
 def check_main_settings(guild):
+    logging.info("Main roleall registered=%s, verifylock target=%s", bool(bot.get_command("roleall")), cfg().unverified)
     logging.info("Main verifylock registered=%s active=%s", bool(bot.get_command("verifylock")),
                  "verifylock" in cfg().data)
     logging.info("Main whitelist roles found=%d/%d", sum(bool(guild.get_role(r)) for r in cfg().whitelist_roles),
@@ -2723,7 +2889,7 @@ def check_main_settings(guild):
     logging.info("Main routing: category=%s logs=%s welcome=%s teams=%s", cfg().category,
                  cfg().transcript_channel, cfg().welcome, cfg().teams)
     logging.info("Main commands ready=%s", all(bot.get_command(cmd) for cmd in
-                 ("ticketpanel", "dashboard", "verify", "verifylock", "say", "escalate", "deescalate",
+                 ("ticketpanel", "dashboard", "verify", "verifylock", "roleall", "say", "escalate", "deescalate",
                   "setup", "globalban", "unglobalban")))
     logging.info("Main ticket category ready=%s, Monolith installed=%s, ban permission=%s",
                  isinstance(guild.get_channel(cfg().category), discord.CategoryChannel),
@@ -2748,6 +2914,12 @@ async def on_ready():
     if g:
         check_main_settings(g)
         await load_main_artwork(g)
+        if "verifylock" in cfg().data and not cfg().locked:
+            async with server_setup._locks.setdefault(g.id, asyncio.Lock()):
+                try:
+                    await restore_legacy_visibility(g)
+                except (discord.HTTPException, OSError, ValueError) as exc:
+                    logging.warning("Verifylock restoration failed (%s)", type(exc).__name__)
         logging.info("Main notification roles configured=%d", len(cfg().pings))
     await check_monolith(g or discord.Object(id=MAIN_GUILD_ID))
     if g:
