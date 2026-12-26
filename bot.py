@@ -1685,20 +1685,51 @@ async def monolith_panel_url(guild):
                 return message.jump_url
         except discord.NotFound:
             pass
-    # The server may have reposted Monolith's panel.
-    async for message in room.history(limit=100):
-        if is_monolith_panel(message):
-            return message.jump_url
+    # A server can move the official card independently of our own panel.
+    rooms = [room]
+    if cfg().primary:
+        unverified = guild.get_role(cfg().unverified)
+        rooms.extend(other for other in guild.text_channels
+                     if other.id != room.id and re.sub("[^a-z]", "", other.name.lower()) in ("verify", "verification")
+                     and unverified and other.permissions_for(unverified).view_channel
+                     and other.permissions_for(unverified).read_message_history)
+    for candidate in rooms:
+        try:
+            async for message in candidate.history(limit=100):
+                if is_monolith_panel(message):
+                    return message.jump_url
+        except discord.Forbidden:
+            continue
     raise LinkUnavailable()
+
+
+async def verification_target(guild):
+    # Monolith's links API only reads existing links. The member must invoke
+    # Monolith in Discord to receive the one-time URL for their own account.
+    try:
+        return await asyncio.wait_for(monolith_panel_url(guild), timeout=2)
+    except (LinkUnavailable, discord.HTTPException, aiohttp.ClientError, TimeoutError):
+        room = verification_channel(guild)
+        if not room or not monolith_app(guild):
+            raise LinkUnavailable()
+        return f"https://discord.com/channels/{guild.id}/{room.id}"
 
 
 async def check_monolith(guild):
     if isinstance(guild, discord.Guild):
         try:
-            await monolith_panel_url(guild)
-            logging.info("Monolith verification button confirmed on official Discord panel")
+            target = await verification_target(guild)
+            mode = "official button" if is_panel_url(target) else "channel with /verify"
+            logging.info("Monolith verification DM route: %s", mode)
+            if cfg().primary:
+                room = verification_channel(guild)
+                unverified = guild.get_role(cfg().unverified)
+                if room and unverified:
+                    perms = room.permissions_for(unverified)
+                    logging.info("Monolith verification channel: visible=%s commands=%s",
+                                 perms.view_channel, perms.use_application_commands)
         except (discord.HTTPException, LinkUnavailable):
-            logging.warning("Monolith verification panel unavailable")
+            logging.warning("Monolith app or verification channel unavailable")
     if uses_monolith_api(guild):
         try:
             admin = await ensure_monolith_key(guild)
@@ -1785,18 +1816,27 @@ VERIFY_WINDOW = 900
 verification_jobs = {}
 
 
+def is_panel_url(url):
+    return bool(re.fullmatch(r"https://discord\.com/channels/\d+/\d+/\d+", url))
+
+
 def link_panel(guild, owner, url, status=None):
     ui = discord.ui
+    panel = is_panel_url(url)
+    instructions = ("Open the Monolith message below and select **Verify with Monolith**."
+                    if panel else "Open the verification channel below. Type `/verify`, choose **Monolith** and send the command.")
+    label = "Open Monolith Panel" if panel else "Open Verification Channel"
     view = ui.LayoutView(timeout=None)
     view.add_item(ui.Container(
         gallery(art_url(cfg().verification)),
         ui.TextDisplay(dashboard_heading("Verify with Monolith", "verification")),
         ui.TextDisplay(
-            f"**{clean(guild.name)}**\nOpen the official Monolith post below and select **Verify with Monolith** there to get your personal Roblox verification link. "
-            "Once Monolith updates your verification in the server, I'll send you a **Confirm Account** button here.\n\n"
+            f"**{clean(guild.name)}**\n{instructions}\n\n"
+            "Use the one-time link Monolith sends you to sign in with Roblox. "
+            "I'll send **Confirm Account** here when your profile is linked.\n\n"
             + (status or "If you've finished and haven't received the button, select **Check Status**.")),
         ui.ActionRow(
-            ui.Button(label="Open Monolith Panel", emoji=cfg().icons.get("verification"), url=url),
+            ui.Button(label=label, emoji=cfg().icons.get("verification"), url=url),
             ui.Button(label="Check Status", emoji=cfg().icons.get("status"), style=discord.ButtonStyle.secondary,
                       custom_id=f"flmono:retry:{guild.id}:{owner}:0")),
         ui.TextDisplay("-# I'll check for 15 minutes. Keep your link private. Never send anyone your password or sign-in codes."),
@@ -1805,10 +1845,10 @@ def link_panel(guild, owner, url, status=None):
 
 
 async def send_link_instructions(guild, member):
-    url = await monolith_panel_url(guild)
+    url = await verification_target(guild)
     dm = await member.send(view=link_panel(guild, member.id, url), files=art_files(cfg().verification, cfg().footer),
                            allowed_mentions=discord.AllowedMentions.none())
-    logging.info("Sent Monolith verification card with official panel link")
+    logging.info("Sent Monolith verification DM using %s", "official card" if is_panel_url(url) else "/verify")
     return dm
 
 
@@ -1912,8 +1952,8 @@ async def on_audit_log_entry_create(entry):
 VERIFY_BANNER = "https://images-ext-1.discordapp.net/external/yQ8Yft-v_tAz82t4ss6RWsFv7Uq8Zf0i1BYJkGTveL4/https/config.monolithtech.cc/api/public/banners/ef3cab21a11a4af4/926f93ab02ee7088732cd2315027fb23733449a0bd36918c3b51366835ab6cef.png?format=webp&quality=lossless"
 UNVERIFIED_ID = 1478933852314402887
 VERIFIED_ID = 1584350040267161661
-VERIFY_START = "flmono:start"
-VERIFY_START_IDS = {VERIFY_START, "flverify:start"}
+VERIFY_START = "flmono:start:v2"
+VERIFY_START_IDS = {VERIFY_START, "flmono:start", "flverify:start"}
 VERIFY_INFO = "flverify:info"
 verifying = set()
 
@@ -1924,7 +1964,7 @@ def verify_panel():
     view.add_item(ui.Container(
         gallery(art_url(cfg().verification)),
         ui.TextDisplay(dashboard_heading("Verify with Monolith", "verification")),
-        ui.TextDisplay("Select **Verify with Monolith** for instructions in your DMs. Complete verification on the official Monolith panel, then confirm your Roblox profile here to sync your server nickname."),
+        ui.TextDisplay("Select **Verify with Monolith** to continue in your DMs. If your Roblox account is already linked, you can confirm it right away."),
         ui.ActionRow(
             ui.Button(label="Verify with Monolith", emoji=cfg().icons.get("verification"), style=discord.ButtonStyle.secondary, custom_id=VERIFY_START)),
         footer()))
@@ -1982,11 +2022,11 @@ async def begin_verification(i):
         return await i.response.send_message("Your verification request is already in progress.", ephemeral=True)
     verifying.add(i.user.id)
     try:
-        await i.response.send_message("Check your direct messages from Florida Operations for the next step.", ephemeral=True)
+        await i.response.send_message("Check your DMs for the next step. You can also use Monolith’s `/verify` in this server to get your personal sign-in link.", ephemeral=True)
         if uses_monolith_api(i.guild):
             try:
-                account = await linked_account(i.guild, i.user.id)
-            except (ValueError, aiohttp.ClientError, TimeoutError):
+                account = await asyncio.wait_for(linked_account(i.guild, i.user.id), timeout=4)
+            except (ValueError, aiohttp.ClientError, TimeoutError, KeyError):
                 account = None
             if account:
                 previous = verification_jobs.pop((i.guild.id, i.user.id), None)
@@ -1999,9 +2039,9 @@ async def begin_verification(i):
         original = await send_link_instructions(i.guild, i.user)
         start_monolith_watch(i.guild, i.user, original)
     except LinkUnavailable:
-        await status_update(i, "The official Monolith panel is missing. Ask staff to restore it in the verification channel.")
+        await status_update(i, "Run Monolith’s `/verify` in this server to get your one-time link. If the command is missing, contact staff.")
     except discord.Forbidden:
-        await status_update(i, "I couldn't send you a DM. Allow direct messages from this server and try again.")
+        await status_update(i, "Your DMs are closed. Use Monolith’s `/verify` here, then allow DMs and press **Verify with Monolith** again to confirm.")
     except (LinkUnavailable, discord.HTTPException, aiohttp.ClientError, TimeoutError, ValueError, KeyError) as exc:
         logging.warning("Verification unavailable: %s (code %s)", type(exc).__name__, getattr(exc, "code", None))
         if isinstance(exc, discord.NotFound) and exc.code == 10062:
@@ -2042,7 +2082,7 @@ async def apply_verified(member, account):
 
 async def monolith_status(guild, user_id):
     if uses_monolith_api(guild):
-        return "Monolith hasn’t linked a Roblox account yet. Finish verification on the official panel, then select **Check Status**."
+        return "Monolith hasn’t confirmed your account yet. Finish signing in, then select **Check Status**."
     member = await guild.fetch_member(user_id)
     if not member.get_role(cfg().verified):
         return "**Waiting for Monolith.** Monolith hasn't applied the Verified Member role in this server. Complete the server's Monolith verification and select **Check Status**."
@@ -2055,12 +2095,12 @@ async def monolith_status(guild, user_id):
 
 async def verification_notice(i, guild, text):
     try:
-        url = await monolith_panel_url(guild)
+        url = await verification_target(guild)
         await i.message.edit(view=link_panel(guild, i.user.id, url, text),
                              attachments=art_files(cfg().verification, cfg().footer),
                              allowed_mentions=discord.AllowedMentions.none())
     except LinkUnavailable:
-        await i.user.send("The official Monolith panel is unavailable. Ask staff to restore it in the verification channel.")
+        await i.user.send("Run Monolith’s `/verify` in the server, then return here and select **Check Status**.")
     except discord.HTTPException as exc:
         logging.warning("Verification notice failed (Discord code %s)", exc.code)
 
@@ -2098,7 +2138,7 @@ async def confirm_verification(i, key):
             logging.warning("Verification interaction acknowledgement failed (Discord code %s)", exc.code)
             return
         if migration:
-            url = await monolith_panel_url(guild)
+            url = await verification_target(guild)
             if expired or (job and job[2] != i.message.id):
                 retired = discord.ui.LayoutView(timeout=None)
                 retired.add_item(discord.ui.TextDisplay("This verification link was replaced. Use the latest Monolith message below."))
@@ -2370,7 +2410,8 @@ async def refresh_main_panels(guild):
                     filenames = [artwork[source][0] for source in sources]
                     menu_ready = slot != "dashboard" or (DASH_MENU in current and all(
                         key in current and label in current for key, label, _ in cfg().options))
-                    if (menu_ready and all(name in current for name in filenames) and
+                    if (menu_ready and (slot != "verification" or VERIFY_START in current)
+                            and all(name in current for name in filenames) and
                             all(str(e.id) in current for e in cfg().icons.values() if str(e.id) in expected)):
                         logging.info("Main panel %s already current", slot)
                     else:
