@@ -1859,6 +1859,10 @@ def is_panel_url(url):
     return bool(re.fullmatch(r"https://discord\.com/channels/\d+/\d+/\d+", url))
 
 
+def panel_in_channel(url, channel_id):
+    return is_panel_url(url or "") and url.split("/")[-2] == str(channel_id)
+
+
 def link_panel(guild, owner, url, status=None):
     ui = discord.ui
     panel = is_panel_url(url)
@@ -2014,23 +2018,31 @@ VERIFY_INFO = "flverify:info"
 verifying = set()
 
 
-def verify_panel(target=None):
+def verify_panel(target=None, *, channel_id=None):
     ui = discord.ui
     if cfg().primary and not target:
         target = official_panels.get(MAIN_GUILD_ID)
+    view = ui.LayoutView(timeout=None)
+    if panel_in_channel(target, channel_id):
+        # Monolith already supplies the full banner and sign-in button here.
+        view.add_item(ui.Container(ui.Section(
+            ui.TextDisplay(f"Need help with [Monolith]({target})? Get the steps and confirm your account privately."),
+            accessory=ui.Button(label="Send to DMs", style=discord.ButtonStyle.secondary, custom_id=VERIFY_START))))
+        return view
     if target and is_panel_url(target):
         intro = "Open the official Monolith message and press **Verify with Monolith** to receive your personal Roblox sign-in link."
-        action = ui.Button(label="Open Monolith", emoji=cfg().icons.get("verification"), url=target)
+        actions = [ui.Button(label="Open Monolith", emoji=cfg().icons.get("verification"), url=target),
+                   ui.Button(label="Send to DMs", style=discord.ButtonStyle.secondary, custom_id=VERIFY_START)]
+        intro += " For private instructions and account confirmation, choose **Send to DMs**."
     else:
         intro = "Select **Verify with Monolith** to continue in your DMs. If your Roblox account is already linked, you can confirm it right away."
-        action = ui.Button(label="Verify with Monolith", emoji=cfg().icons.get("verification"),
-                           style=discord.ButtonStyle.secondary, custom_id=VERIFY_START)
-    view = ui.LayoutView(timeout=None)
+        actions = [ui.Button(label="Verify with Monolith", emoji=cfg().icons.get("verification"),
+                             style=discord.ButtonStyle.secondary, custom_id=VERIFY_START)]
     view.add_item(ui.Container(
         gallery(art_url(cfg().verification)),
         ui.TextDisplay(dashboard_heading("Verify with Monolith", "verification")),
         ui.TextDisplay(intro),
-        ui.ActionRow(action),
+        ui.ActionRow(*actions),
         footer()))
     return view
 
@@ -2048,16 +2060,15 @@ async def verify(ctx):
                 target = await verification_target(ctx.guild)
             except LinkUnavailable:
                 return await ctx.send("Check Monolith and the verification channel in `!setup`.", delete_after=12)
-            if is_panel_url(target) and target.split("/")[-2] == str(ctx.channel.id):
-                return await ctx.send(f"[Verify with Monolith]({target}) is already available here.",
-                                      suppress_embeds=True, delete_after=8)
-        view = verify_panel(target)
+        view = verify_panel(target, channel_id=ctx.channel.id)
+        compact = panel_in_channel(target, ctx.channel.id)
+        files = [] if compact else art_files(cfg().verification, cfg().footer)
         if ctx.channel.permissions_for(ctx.me).read_message_history:
             async for msg in ctx.channel.history(limit=100):
                 if is_verify_panel(msg, ctx.me.id):
-                    await msg.edit(view=view, attachments=art_files(cfg().verification, cfg().footer))
+                    await msg.edit(view=view, attachments=files)
                     return
-        await ctx.send(view=view, files=art_files(cfg().verification, cfg().footer), nonce=str(ctx.message.id))
+        await ctx.send(view=view, files=files, nonce=str(ctx.message.id))
 
 
 @verify.error
@@ -2105,12 +2116,14 @@ async def begin_verification(i):
                 previous = verification_jobs.pop((i.guild.id, i.user.id), None)
                 if previous:
                     previous[0].cancel()
-                await i.user.send(view=confirmation_view(i.guild, i.user.id, account),
-                                  files=art_files(cfg().verification, cfg().footer),
-                                  nonce=f"verify{i.id}"[-25:], allowed_mentions=discord.AllowedMentions.none())
+                dm = await i.user.send(view=confirmation_view(i.guild, i.user.id, account),
+                                       files=art_files(cfg().verification, cfg().footer),
+                                       nonce=f"verify{i.id}"[-25:], allowed_mentions=discord.AllowedMentions.none())
+                await status_update(i, f"[Confirm your linked Roblox account in DMs]({dm.jump_url})")
                 return
         original = await send_link_instructions(i.guild, i.user)
         start_monolith_watch(i.guild, i.user, original)
+        await status_update(i, f"[Open your verification DM]({original.jump_url})")
     except LinkUnavailable:
         await status_update(i, "Run Monolith’s `/verify` in this server to get your one-time link. If the command is missing, contact staff.")
     except discord.Forbidden:
@@ -2463,12 +2476,14 @@ async def refresh_main_panels(guild):
     panels = (
         (1584677922487271528, "dashboard", is_dashboard, dashboard_view),
         (1586127742687252490, "assistance", is_assistance_panel, lambda: assistance_view(art_url(cfg().assistance))),
-        (cfg().verify_channel, "verification", is_verify_panel, verify_panel),
+        (cfg().verify_channel, "verification", is_verify_panel, lambda: verify_panel(channel_id=cfg().verify_channel)),
     )
     async with panel_lock:
         for channel_id, slot, matches, render in panels:
             room = guild.get_channel(channel_id)
             sources = (getattr(cfg(), slot), cfg().footer)
+            if slot == "verification" and panel_in_channel(official_panels.get(guild.id), channel_id):
+                sources = ()
             if not room or not room.permissions_for(guild.me).read_message_history:
                 logging.warning("Main panel %s channel unavailable", slot)
                 continue
@@ -2486,7 +2501,7 @@ async def refresh_main_panels(guild):
                     menu_ready = slot != "dashboard" or (DASH_MENU in current and all(
                         key in current and label in current for key, label, _ in cfg().options))
                     verify_target = official_panels.get(guild.id, VERIFY_START)
-                    if (menu_ready and (slot != "verification" or verify_target in current)
+                    if (menu_ready and (slot != "verification" or (verify_target in current and VERIFY_START in current))
                             and all(name in current for name in filenames) and
                             all(str(e.id) in current for e in cfg().icons.values() if str(e.id) in expected)):
                         logging.info("Main panel %s already current", slot)
