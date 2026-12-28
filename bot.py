@@ -739,6 +739,7 @@ async def command_list(ctx):
         "`!setup` Configure this server.\n"
         "`!ticketpanel` Post the assistance panel.\n"
         "`!dashboard` Post the community dashboard.\n"
+        "`!departments` Post the department directory and join links.\n"
         "`!verify` Post the verification panel.\n"
         "`!roleall <role>` Assign a role to everyone after confirmation."
     )
@@ -1484,6 +1485,68 @@ async def dashboard_error(ctx, error):
     await ctx.send("Could not post the dashboard. Check my channel, file, and embed permissions.", delete_after=12)
 
 
+DEPARTMENT_CARD_ID = 1586257515
+DEPARTMENTS = (
+    ("Florida Highway Patrol", "Highway patrol, traffic enforcement and crash investigations.", "RZvCN2Wm6K"),
+    ("Miami-Dade Sheriff Office", "County patrol, emergency calls and criminal investigations.", "WcCTcQ34s"),
+    ("Miami Dade Fire Rescue", "Fire suppression, rescue operations and emergency medical care.", "p3nGMquZZj"),
+)
+
+
+def department_view():
+    ui = discord.ui
+    card = ui.Container(
+        gallery(art_url(MAIN_ART["departments"])),
+        ui.TextDisplay(dashboard_heading("Department Directory")),
+        ui.TextDisplay("Join a department’s Discord to review its requirements, find open positions and apply."),
+        id=DEPARTMENT_CARD_ID,
+    )
+    for name, description, code in DEPARTMENTS:
+        card.add_item(ui.Separator())
+        card.add_item(ui.Section(
+            ui.TextDisplay(f"**{name}**\n{description}"),
+            accessory=ui.Button(label="Join Server", url=f"https://discord.gg/{code}"),
+        ))
+    card.add_item(gallery(art_url(MAIN_ART["footer"])))
+    view = ui.LayoutView(timeout=None)
+    view.add_item(card)
+    return view
+
+
+@bot.command()
+@commands.guild_only()
+@commands.has_guild_permissions(administrator=True)
+async def departments(ctx):
+    sources = (MAIN_ART["departments"], MAIN_ART["footer"])
+    if main_server(ctx.guild) and not all(source in artwork for source in sources):
+        await load_main_artwork(ctx.guild)
+    if not all(source in artwork for source in sources):
+        return await ctx.send("The department banners are unavailable. Check the artwork archive and retry.", delete_after=15)
+    async with panel_lock:
+        view = department_view()
+        if ctx.channel.permissions_for(ctx.me).read_message_history:
+            async for msg in ctx.channel.history(limit=100):
+                if (msg.author.id != ctx.me.id or msg.webhook_id or len(msg.components) != 1
+                        or msg.components[0].id != DEPARTMENT_CARD_ID):
+                    continue
+                try:
+                    await msg.edit(view=view, attachments=art_files(*sources),
+                                   allowed_mentions=discord.AllowedMentions.none())
+                    return
+                except discord.NotFound:
+                    continue
+        await ctx.send(view=view, files=art_files(*sources), nonce=str(ctx.message.id),
+                       allowed_mentions=discord.AllowedMentions.none())
+
+
+@departments.error
+async def departments_error(ctx, error):
+    if isinstance(error, commands.MissingPermissions):
+        return await ctx.send("Only administrators can post the department directory.", delete_after=6)
+    logging.error("Departments failed (%s)", type(getattr(error, "original", error)).__name__)
+    await ctx.send("Could not post the directory. Check Send Messages, Attach Files and Embed Links.", delete_after=10)
+
+
 MAILBOX = "<:whitemailbox:1585424067714883594>"
 FORMS = {
     "question": ("Question", [
@@ -1564,6 +1627,7 @@ FLORIDA_GUILD_ID = 1036752281858744410
 MAIN_GUILD_ID = 1397714170157338667
 MAIN_ART_CHANNEL = 1584699010256740542
 MAIN_IMAGES = {
+    "departments": 1586257515145076736,
     "footer": 1586257551694237819,
     "verification": 1586257599286878219,
     "assistance": 1586257640961609852,
@@ -1631,6 +1695,7 @@ async def restore_main_artwork(guild):
     if not missing:
         return
     links = os.getenv("MAIN_BANNER_URLS", "").split()
+    links.append(os.getenv("DEPARTMENTS_BANNER_URL", "").strip())
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
         await asyncio.gather(*(fetch_main_image(session, slot, url) for slot in missing
                                for url in links if f"/{MAIN_IMAGES[slot]}/" in url))
@@ -3190,7 +3255,7 @@ def check_main_settings(guild):
                  cfg().transcript_channel, cfg().welcome, cfg().teams)
     logging.info("Main commands ready=%s", all(bot.get_command(cmd) for cmd in
                  ("ticketpanel", "dashboard", "verify", "verifylock", "roleall", "say", "escalate", "deescalate",
-                  "setup", "globalban", "unglobalban", "adduser", "cmds", "commands")))
+                  "setup", "globalban", "unglobalban", "adduser", "cmds", "commands", "departments")))
     logging.info("Main ticket category ready=%s, Monolith installed=%s, ban permission=%s",
                  isinstance(guild.get_channel(cfg().category), discord.CategoryChannel),
                  bool(monolith_app(guild)), perms.ban_members)
