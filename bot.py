@@ -686,6 +686,90 @@ def ticket_state(channel):
     return parts[1], int(parts[3]), int(parts[4])
 
 
+@bot.command()
+@commands.guild_only()
+async def adduser(ctx, *, user: str = ""):
+    if not is_staff(ctx.author):
+        return await ctx.send("Only staff can add members to a ticket.", delete_after=8)
+    if (not cfg().category or not isinstance(ctx.channel, discord.TextChannel)
+            or ctx.channel.category_id != cfg().category or not ticket_state(ctx.channel)):
+        return await ctx.send("Use `!adduser` inside an active ticket.", delete_after=8)
+    match = re.fullmatch(r"(?:<@!?([0-9]{17,20})>|([0-9]{17,20}))", user.strip())
+    if not match or not 0 < (uid := int(match[1] or match[2])) < 2**64:
+        return await ctx.send("Use `!adduser @member` or `!adduser <user ID>`.", delete_after=10)
+    try:
+        member = await ctx.guild.fetch_member(uid)
+    except discord.NotFound:
+        return await ctx.send("That member isn't in this server.", delete_after=8)
+    except discord.HTTPException:
+        return await ctx.send("I couldn't look up that member. Please try again.", delete_after=8)
+    if member.bot:
+        return await ctx.send("Choose a server member instead of a bot.", delete_after=8)
+
+    # Routing replaces the channel's overwrite list. Serialize with it so a
+    # simultaneous escalation cannot undo a new participant's access.
+    async with route_lock:
+        try:
+            channel = await ctx.guild.fetch_channel(ctx.channel.id)
+            state = ticket_state(channel)
+            if not state or channel.category_id != cfg().category or channel.id in closing:
+                return await ctx.send("This ticket is no longer open.", delete_after=8)
+            if state[0] == str(member.id) or channel.permissions_for(member).view_channel:
+                return await ctx.send("That member already has access to this ticket.", delete_after=8)
+            access = channel.overwrites_for(member)
+            access.update(view_channel=True, read_message_history=True, send_messages=True, attach_files=True)
+            await channel.set_permissions(member, overwrite=access, reason=f"Ticket participant added by {ctx.author.id}")
+        except discord.Forbidden:
+            return await ctx.send("I need Manage Roles in this ticket to add a member.", delete_after=10)
+        except discord.HTTPException as exc:
+            logging.warning("Ticket participant update failed in %s (Discord %s)", ctx.channel.id, exc.code)
+            return await ctx.send("I couldn't update this ticket's permissions. Please try again.", delete_after=10)
+
+    notice = f"**Member added**  ·  {member.mention}\n-# Added by {ctx.author.mention} with access to the full ticket history."
+    await ctx.send(view=decorated_notice(notice), files=art_files(cfg().footer),
+                   allowed_mentions=discord.AllowedMentions.none(), nonce=str(ctx.message.id))
+
+
+@bot.command(name="cmds", aliases=["commands"])
+@commands.guild_only()
+async def command_list(ctx):
+    ui = discord.ui
+    admin = (
+        "**Administrators**\n"
+        "`!setup` Configure this server.\n"
+        "`!ticketpanel` Post the assistance panel.\n"
+        "`!dashboard` Post the community dashboard.\n"
+        "`!verify` Post the verification panel.\n"
+        "`!roleall <role>` Assign a role to everyone after confirmation."
+    )
+    if main_server(ctx.guild):
+        admin += "\n`!verifylock [off]` Hide channels from unverified members or restore visibility."
+    view = ui.LayoutView(timeout=None)
+    view.add_item(ui.Container(
+        ui.TextDisplay(dashboard_heading("Command Guide")),
+        ui.TextDisplay("Use `!cmds` or `!commands` to open this guide."),
+        ui.Separator(),
+        ui.TextDisplay(
+            "**Staff**\n"
+            "`!adduser @member` Give someone access to this ticket and its history. A user ID also works.\n"
+            "`!escalate` Move this ticket up one support level.\n"
+            "`!deescalate` Move this ticket down one support level.\n"
+            "`!say <message>` Post a message as the bot."
+        ),
+        ui.Separator(),
+        ui.TextDisplay(admin),
+        ui.Separator(),
+        ui.TextDisplay(
+            "**Bot owner**\n"
+            "`!globalban <user ID> [reason]` Ban a user across connected servers.\n"
+            "`!unglobalban <user ID> [reason]` Lift a global ban."
+        ),
+        footer(),
+    ))
+    await ctx.send(view=view, files=art_files(cfg().footer), allowed_mentions=discord.AllowedMentions.none(),
+                   nonce=str(ctx.message.id))
+
+
 async def route_ticket(ctx, step):
     if not is_staff(ctx.author):
         return await ctx.send("Only staff can change a ticket's support level.", delete_after=8)
@@ -3106,7 +3190,7 @@ def check_main_settings(guild):
                  cfg().transcript_channel, cfg().welcome, cfg().teams)
     logging.info("Main commands ready=%s", all(bot.get_command(cmd) for cmd in
                  ("ticketpanel", "dashboard", "verify", "verifylock", "roleall", "say", "escalate", "deescalate",
-                  "setup", "globalban", "unglobalban")))
+                  "setup", "globalban", "unglobalban", "adduser", "cmds", "commands")))
     logging.info("Main ticket category ready=%s, Monolith installed=%s, ban permission=%s",
                  isinstance(guild.get_channel(cfg().category), discord.CategoryChannel),
                  bool(monolith_app(guild)), perms.ban_members)
