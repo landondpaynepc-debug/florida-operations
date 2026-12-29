@@ -15,6 +15,7 @@ from discord.ext import commands, tasks
 from types import SimpleNamespace
 import network_bans
 import server_setup
+import staff_applications
 from server_setup import bind, cfg
 
 intents = discord.Intents.default()
@@ -440,6 +441,14 @@ class CloseTicket(discord.ui.Modal, title="Save Transcript & Delete Ticket"):
 @bot.event
 async def on_message(message):
     bind(message.guild)
+    if (not message.guild and isinstance(message.channel, discord.DMChannel)
+            and not message.author.bot and message.content.strip().casefold() == "apply"):
+        try:
+            await applications.begin(message)
+        except (discord.HTTPException, TimeoutError) as exc:
+            logging.warning("Staff application DM failed (%s)", type(exc).__name__)
+            await message.channel.send("I couldn't open your application. Please send `apply` again.")
+        return
     if main_server(message.guild) and message.channel.id == MAIN_VERIFICATION:
         # Discord also sends deferred replies and follow-ups without a command name.
         # Leave the trusted verification app's responses intact in those cases.
@@ -1726,6 +1735,8 @@ MAIN_VERIFIED = 1586127699594711173
 MAIN_UNVERIFIED = 1586127700572241984
 APPLICATION_CHANNEL = 1587267980667002971
 APPLICATION_ROLES = (1586127682528088186, 1586127681148420268, 1586127680154378321)
+applications = staff_applications.StaffApplications(
+    bot, MAIN_GUILD_ID, APPLICATION_CHANNEL, APPLICATION_ROLES, lambda: artwork.get(MAIN_ART["footer"]))
 MAIN_TEAMS = ((1586127681148420268, "Staff"), (1586127673414000754, "High Rank"),
               (1586127646289428480, "Senior High Rank"))
 MONOLITH_API = "https://config.monolithtech.cc/api/v1"
@@ -2489,7 +2500,15 @@ async def enforce_verification_room(guild):
                 return
             rules = verification_permissions(room)
             if rules != room.overwrites:
-                room = await room.edit(overwrites=rules, reason="Reserve #verification for Monolith /verify")
+                await room.edit(overwrites=rules, reason="Reserve #verification for Monolith /verify")
+                room = await guild.fetch_channel(MAIN_VERIFICATION)
+            monolith = guild.get_member(MONOLITH_APP_ID)
+            if not monolith and monolith_app(guild):
+                monolith = await guild.fetch_member(MONOLITH_APP_ID)
+            if monolith:
+                app_perms = room.permissions_for(monolith)
+                logging.info("Monolith verification access: view=%s send=%s embeds=%s",
+                             app_perms.view_channel, app_perms.send_messages, app_perms.embed_links)
             for role in (guild.default_role, guild.get_role(MAIN_UNVERIFIED),
                          guild.get_role(MAIN_MEMBER), guild.get_role(MAIN_VERIFIED)):
                 if not role:
@@ -3110,6 +3129,8 @@ async def on_interaction(i):
     if i.type != discord.InteractionType.component or not i.message or i.message.author.id != bot.user.id:
         return
     key = i.data.get("custom_id","")
+    if key.startswith(staff_applications.PREFIX):
+        return await applications.handle(i, key)
     if key.startswith(("flmono:confirm:", "flmono:cancel:", "flmono:retry:",
                        "flverify:confirm:", "flverify:cancel:", "flverify:retry:")):
         return await confirm_verification(i, key)
@@ -3246,6 +3267,9 @@ async def on_guild_remove(guild):
 def check_main_settings(guild):
     review_room = guild.get_channel(APPLICATION_CHANNEL)
     review_perms = review_room.permissions_for(guild.me) if review_room else None
+    logging.info("Staff applications DM enabled=%s review ready=%s attachments=%s",
+                 bot.intents.dm_messages, bool(applications.room(guild)),
+                 bool(review_perms and review_perms.attach_files))
     logging.info("Staff applications channel=%s public=%s send=%s history=%s assignable=%s",
                  type(review_room).__name__,
                  review_room.permissions_for(guild.default_role).view_channel if review_room else None,
