@@ -9,6 +9,41 @@ from discord import ui
 
 PREFIX = "fsapp:1:"
 NONE = discord.AllowedMentions.none()
+MIN_SENTENCES = (2, 2, 1, 2, 2, 2, 2, 2)
+# These are the management section's ranks in Florida, not similarly named
+# ranks in other sections or higher-placed utility and quarantine roles.
+REVIEW_ROLES = (
+    1586127656662073464,  # Management
+    1586127654535299074,  # Senior
+    1586127652584955936,  # Trial
+    1586127650987188354,  # Lead
+    1586127646289428480,  # Ownership
+)
+
+
+def can_review(member, guild, channel):
+    return (not member.bot and channel.permissions_for(member).view_channel
+            and (member.id == guild.owner_id or any(member.get_role(rid) for rid in REVIEW_ROLES)))
+
+
+def sentence_count(text):
+    """Count punctuated sentences, ignoring common abbreviations and punctuation-only filler."""
+    text = re.sub(r"\b(?:e\.g|i\.e|Mr|Ms|Mrs|Dr|Sr|Jr|St|vs)\.(?=\s+\w)", "", text, flags=re.I)
+    text = re.sub(r"\b(?:[a-z]\.){2,}(?=\s+[a-z])", "abbreviation", text)
+    count = 0
+    start = 0
+    for end in re.finditer(r"""[.!?…]+["'”’)\]]*(?=\s|$)""", text):
+        words = re.findall(r"[^\W\d_]+(?:['’\-][^\W\d_]+)*|\d+", text[start:end.start()])
+        if len(words) >= 2 and any(w[0].isalpha() for w in words):
+            count += 1
+        start = end.end()
+    return count
+
+
+def short_answers(answers):
+    return [i for i, value in sorted(answers.items()) if sentence_count(value) < MIN_SENTENCES[i]]
+
+
 SCENARIOS = (
     "A friend is reported for RDM. How do you keep the review fair?",
     "Two players give conflicting accounts of a crash. What evidence would you check?",
@@ -67,21 +102,32 @@ def draft(owner, seed, answers):
     card = ui.Container(ui.TextDisplay("## Florida State Roleplay · Staff Application"))
     if not answers:
         card.add_item(ui.TextDisplay(
-            "Answer eight questions in two short forms. You can edit your answers before sending them to the review team.\n\n"
+            "Answer eight questions in two forms. Write **at least two complete sentences per answer**. "
+            "Availability needs **one sentence**. End each sentence with a period, question mark or exclamation point.\n\n"
             "**1 · About you**\nMotivation, experience, availability and teamwork.\n"
             "**2 · Staff scenarios**\nServer rules, handling reports and speaking with players."))
         card.add_item(ui.Separator())
         card.add_item(ui.TextDisplay("-# Keep personal details, passwords and contact information out of your answers."))
         actions = [button("Start Application", owner, seed, "first")]
     else:
+        short = short_answers(answers)
         complete = len(answers) == 8
-        card.add_item(ui.TextDisplay("**8 of 8 · Review your answers**\nSelect Submit to share these answers with the review team."
-                                    if complete else "**4 of 8 · About you saved**\nContinue to the staff scenarios."))
+        if short:
+            numbers = ", ".join(str(n + 1) for n in short)
+            heading = (f"**Draft saved · Revise {numbers}**\n"
+                       "Write at least two complete sentences per answer, or one for availability. "
+                       "End each with . ! or ?")
+        elif complete:
+            heading = "**8 of 8 · Review your answers**\nSelect Submit to share these answers with the review team."
+        else:
+            heading = "**4 of 8 · About you saved**\nContinue to the staff scenarios."
+        card.add_item(ui.TextDisplay(heading))
         card.add_item(ui.Separator())
         add_answers(card, seed, answers)
-        actions = [button("Edit About You", owner, seed, "first"),
-                   button("Edit Scenarios" if complete else "Continue", owner, seed, "second")]
-        if complete:
+        actions = [button("Edit About You", owner, seed, "first")]
+        if complete or not short:
+            actions.append(button("Edit Scenarios" if complete else "Continue", owner, seed, "second"))
+        if complete and not short:
             actions.append(button("Submit", owner, seed, "submit"))
     card.add_item(ui.ActionRow(*actions, button("Cancel", owner, seed, "cancel")))
     return card
@@ -112,7 +158,9 @@ class ApplicationForm(ui.Modal):
         for n in range(0, 4) if first else range(4, 8):
             field = ui.TextInput(style=discord.TextStyle.paragraph, max_length=320,
                                  required=True, default=answers.get(n))
-            self.add_item(ui.Label(text=f"{n+1}. {topics[n]}", description=questions(seed)[n], component=field))
+            minimum = "1+ sentence" if MIN_SENTENCES[n] == 1 else "2+ sentences"
+            self.add_item(ui.Label(text=f"{n+1}. {topics[n]} · {minimum}",
+                                   description=questions(seed)[n], component=field))
             self.inputs[n] = field
 
     async def on_submit(self, interaction):
@@ -156,6 +204,43 @@ class StaffApplications:
         perms = channel.permissions_for(guild.me)
         if perms.view_channel and perms.send_messages and perms.read_message_history:
             return channel
+
+    async def ensure_review_access(self, guild):
+        """Give only the designated ranks access to this guild's private review channel."""
+        if guild.id != self.guild_id or not self.room(guild):
+            return
+        try:
+            room = await guild.fetch_channel(self.channel_id)
+            if room.permissions_for(guild.default_role).view_channel:
+                logging.warning("Staff application review channel is public. Skipped permission changes.")
+                return
+            for rid in REVIEW_ROLES:
+                role = guild.get_role(rid)
+                if not role or role.managed or role.is_default():
+                    logging.warning("Staff application review role unavailable: %s", rid)
+                    continue
+                perms = room.permissions_for(role)
+                if perms.view_channel and perms.read_message_history:
+                    continue
+                overwrite = room.overwrites_for(role)
+                overwrite.update(view_channel=True, read_message_history=True)
+                try:
+                    await room.set_permissions(role, overwrite=overwrite,
+                                               reason="Management staff application review access")
+                except discord.HTTPException as exc:
+                    logging.warning("Staff application access failed for %s (Discord %s)", rid, exc.code)
+            room = await guild.fetch_channel(self.channel_id)
+            ready = []
+            for rid in REVIEW_ROLES:
+                role = guild.get_role(rid)
+                if role:
+                    perms = room.permissions_for(role)
+                    if perms.view_channel and perms.read_message_history:
+                        ready.append(rid)
+            logging.info("Staff application review access confirmed %d/%d, public=%s",
+                         len(ready), len(REVIEW_ROLES), room.permissions_for(guild.default_role).view_channel)
+        except discord.HTTPException as exc:
+            logging.warning("Staff application review permission check failed (Discord %s)", exc.code)
 
     async def notice(self, i, text):
         if i.response.is_done():
@@ -208,8 +293,8 @@ class StaffApplications:
             if key.endswith(":cancel"):
                 return await msg.edit(**self.note("Application cancelled", "DM me `apply` to start again.", True))
             answers = read_answers(msg)
-            if values is not None:
-                answers.update(values)
+            if values is not None or short_answers(answers):
+                answers.update(values or {})
                 return await msg.edit(**self.payload(draft(owner, seed, answers), True))
             if len(answers) != 8 or not key.endswith(":submit"):
                 return await self.notice(i, "Complete both forms before submitting.")
@@ -237,10 +322,13 @@ class StaffApplications:
 
     async def decide(self, i, key, owner, seed, action):
         if (i.guild_id != self.guild_id or i.channel_id != self.channel_id
-                or not self.room(i.guild) or not i.channel.permissions_for(i.user).view_channel):
-            return await self.notice(i, "Review applications in the private review channel.")
+                or not self.room(i.guild) or not can_review(i.user, i.guild, i.channel)):
+            return await self.notice(i, "Only Management and Ownership can review applications in this channel.")
         await i.response.defer(ephemeral=True, thinking=True)
         async with self.locks[owner % len(self.locks)]:
+            reviewer = await i.guild.fetch_member(i.user.id)
+            if not can_review(reviewer, i.guild, i.channel):
+                return await self.notice(i, "You no longer have permission to review applications.")
             msg = await i.channel.fetch_message(i.message.id)
             if msg.author.id != self.bot.user.id or key not in controls(msg):
                 return await self.notice(i, "Another reviewer has already handled this application.")
