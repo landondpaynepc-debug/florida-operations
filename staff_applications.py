@@ -12,8 +12,9 @@ NONE = discord.AllowedMentions.none()
 MIN_SENTENCES = (2, 2, 1, 2, 2, 2, 2, 2)
 # These are the management section's ranks in Florida, not similarly named
 # ranks in other sections or higher-placed utility and quarantine roles.
+MANAGEMENT_ROLE = 1586127656662073464
 REVIEW_ROLES = (
-    1586127656662073464,  # Management
+    MANAGEMENT_ROLE,
     1586127654535299074,  # Senior
     1586127652584955936,  # Trial
     1586127650987188354,  # Lead
@@ -134,7 +135,8 @@ def draft(owner, seed, answers):
 
 
 def review(owner, seed, answers, decision=None, reviewer=None):
-    card = ui.Container(ui.TextDisplay("## Staff Application"),
+    heading = "## Staff Application" if decision else f"## Staff Application\n<@&{MANAGEMENT_ROLE}>"
+    card = ui.Container(ui.TextDisplay(heading),
                         ui.TextDisplay(f"**Applicant**  <@{owner}> · `{owner}`\n**Reference**  `{seed}`"),
                         ui.Separator())
     add_answers(card, seed, answers)
@@ -239,6 +241,10 @@ class StaffApplications:
                         ready.append(rid)
             logging.info("Staff application review access confirmed %d/%d, public=%s",
                          len(ready), len(REVIEW_ROLES), room.permissions_for(guild.default_role).view_channel)
+            team = guild.get_role(MANAGEMENT_ROLE)
+            logging.info("Staff application Management ping ready=%s",
+                         bool(team and MANAGEMENT_ROLE in ready and
+                              (team.mentionable or room.permissions_for(guild.me).mention_everyone)))
         except discord.HTTPException as exc:
             logging.warning("Staff application review permission check failed (Discord %s)", exc.code)
 
@@ -315,7 +321,15 @@ class StaffApplications:
                 ):
                     break
             else:
-                await room.send(**self.payload(review(owner, seed, answers)), nonce=f"app{seed}")
+                team = guild.get_role(MANAGEMENT_ROLE)
+                if not team or team.is_default() or team.managed:
+                    return await self.notice(i, "The Management role is unavailable. Your draft is saved.")
+                post = self.payload(review(owner, seed, answers))
+                post["allowed_mentions"] = discord.AllowedMentions(
+                    roles=[team], users=False, everyone=False, replied_user=False)
+                receipt = await room.send(**post, nonce=f"app{seed}")
+                if team not in receipt.role_mentions:
+                    logging.warning("Staff application posted without a confirmed Management mention")
             await msg.edit(**self.note("Application submitted",
                            f"Your application is with the Florida State Roleplay review team. "
                            f"I’ll DM you when a decision is made.\n-# Reference `{seed}`", True))
