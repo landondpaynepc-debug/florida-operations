@@ -440,17 +440,17 @@ class CloseTicket(discord.ui.Modal, title="Save Transcript & Delete Ticket"):
 @bot.event
 async def on_message(message):
     bind(message.guild)
-    if (main_server(message.guild) and message.author.id == MONOLITH_APP_ID
-            and message.channel.id == MAIN_VERIFICATION and is_monolith_panel(message)):
-        official_panels[message.guild.id] = message.jump_url
-        return
     if main_server(message.guild) and message.channel.id == MAIN_VERIFICATION:
-        # Real slash commands are interactions. A typed "/verify" is just chat.
+        # Discord also sends deferred replies and follow-ups without a command name.
+        # Leave the trusted verification app's responses intact in those cases.
         if message.author.id == message.guild.me.id and not message.webhook_id:
             return
-        if message.author.id == MONOLITH_APP_ID:
-            interaction = message.interaction if message.type == discord.MessageType.chat_input_command else None
-            if interaction and interaction.name == "verify":
+        if message.author.id == MONOLITH_APP_ID or message.application_id == MONOLITH_APP_ID:
+            if is_monolith_panel(message):
+                official_panels[message.guild.id] = message.jump_url
+                return
+            command = getattr(getattr(message, "interaction", None), "name", None)
+            if command in (None, "verify"):
                 return
         try:
             await message.delete()
@@ -1724,6 +1724,8 @@ MAIN_TRANSCRIPTS = 1586256702821634220
 MAIN_VERIFICATION = 1586127712114835466
 MAIN_VERIFIED = 1586127699594711173
 MAIN_UNVERIFIED = 1586127700572241984
+APPLICATION_CHANNEL = 1587267980667002971
+APPLICATION_ROLES = (1586127682528088186, 1586127681148420268, 1586127680154378321)
 MAIN_TEAMS = ((1586127681148420268, "Staff"), (1586127673414000754, "High Rank"),
               (1586127646289428480, "Senior High Rank"))
 MONOLITH_API = "https://config.monolithtech.cc/api/v1"
@@ -2444,25 +2446,30 @@ def verification_channel(guild):
 
 
 def verification_permissions(room):
-    """Keep verification read-only without changing channel visibility or other permissions."""
+    """Keep the slash command composer available. on_message removes normal chat."""
     guild = room.guild
     rules = room.overwrites
     everyone = rules.setdefault(guild.default_role, discord.PermissionOverwrite())
-    unverified = guild.get_role(MAIN_UNVERIFIED)
-    if unverified:
-        rules.setdefault(unverified, discord.PermissionOverwrite()).use_application_commands = True
-    # Keep both verification apps able to post their cards after the channel is locked.
+    everyone.update(send_messages=True, use_application_commands=True)
+    for rid in (MAIN_UNVERIFIED, MAIN_VERIFIED, MAIN_MEMBER):
+        role = guild.get_role(rid)
+        if role:
+            rules.setdefault(role, discord.PermissionOverwrite()).update(
+                send_messages=True, use_application_commands=True)
+    # Preserve the media and message permissions both apps need for their panels.
     for app_id in (guild.me.id, MONOLITH_APP_ID):
         role = next((r for r in guild.roles if r.is_bot_managed() and r.tags.bot_id == app_id), None)
         if role and not role.permissions.administrator:
-            rules.setdefault(role, discord.PermissionOverwrite()).send_messages = True
+            rules.setdefault(role, discord.PermissionOverwrite()).update(
+                send_messages=True, embed_links=True, attach_files=True)
     for target, overwrite in rules.items():
         if target.id in (guild.me.id, MONOLITH_APP_ID) or (
                 isinstance(target, discord.Role) and target.is_bot_managed()
                 and target.tags.bot_id in (guild.me.id, MONOLITH_APP_ID)):
             continue
-        for key in ("send_messages", "send_messages_in_threads", "create_public_threads",
-                    "create_private_threads", "use_external_apps"):
+        for key in ("send_messages_in_threads", "create_public_threads", "create_private_threads",
+                    "use_external_apps", "send_voice_messages", "send_polls", "mention_everyone",
+                    "attach_files", "embed_links", "send_tts_messages"):
             if overwrite is everyone or getattr(overwrite, key) is True:
                 setattr(overwrite, key, False)
     return rules
@@ -2477,14 +2484,19 @@ async def enforce_verification_room(guild):
     async with verification_room_lock:
         try:
             room = await guild.fetch_channel(MAIN_VERIFICATION)
+            if not room.permissions_for(guild.me).manage_messages:
+                logging.warning("Verification guard needs Manage Messages before enabling the composer")
+                return
             rules = verification_permissions(room)
             if rules != room.overwrites:
                 room = await room.edit(overwrites=rules, reason="Reserve #verification for Monolith /verify")
-            role = guild.get_role(MAIN_UNVERIFIED)
-            if role:
+            for role in (guild.default_role, guild.get_role(MAIN_UNVERIFIED),
+                         guild.get_role(MAIN_MEMBER), guild.get_role(MAIN_VERIFIED)):
+                if not role:
+                    continue
                 perms = room.permissions_for(role)
-                logging.info("Verification guard: visible=%s chat=%s threads=%s commands=%s cleanup=%s",
-                             perms.view_channel, perms.send_messages, perms.send_messages_in_threads,
+                logging.info("Verification guard role=%s visible=%s composer=%s threads=%s commands=%s cleanup=%s",
+                             role.id, perms.view_channel, perms.send_messages, perms.send_messages_in_threads,
                              perms.use_application_commands, room.permissions_for(guild.me).manage_messages)
         except discord.HTTPException as exc:
             logging.warning("Verification guard failed (Discord %s)", exc.code)
@@ -3239,6 +3251,15 @@ async def on_guild_remove(guild):
 
 
 def check_main_settings(guild):
+    review_room = guild.get_channel(APPLICATION_CHANNEL)
+    review_perms = review_room.permissions_for(guild.me) if review_room else None
+    logging.info("Staff applications channel=%s public=%s send=%s history=%s assignable=%s",
+                 type(review_room).__name__,
+                 review_room.permissions_for(guild.default_role).view_channel if review_room else None,
+                 bool(review_perms and review_perms.send_messages),
+                 bool(review_perms and review_perms.read_message_history),
+                 [bool(guild.get_role(rid) and guild.get_role(rid).is_assignable()
+                       and guild.me.guild_permissions.manage_roles) for rid in APPLICATION_ROLES])
     logging.info("Main roleall registered=%s, verifylock target=%s", bool(bot.get_command("roleall")), cfg().unverified)
     logging.info("Main verifylock registered=%s active=%s", bool(bot.get_command("verifylock")),
                  "verifylock" in cfg().data)
