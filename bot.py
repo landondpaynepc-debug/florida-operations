@@ -2502,13 +2502,6 @@ async def enforce_verification_room(guild):
             logging.warning("Verification guard failed (Discord %s)", exc.code)
 
 
-@bot.event
-async def on_guild_channel_update(before, after):
-    if (after.id == MAIN_VERIFICATION and main_server(after.guild)
-            and verification_permissions(after) != after.overwrites):
-        await enforce_verification_room(after.guild)
-
-
 async def sync_main_roles(member, *, confirmed=False):
     """The Verified role is the access gate. Member alone never proves a link."""
     guild = member.guild
