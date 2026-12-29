@@ -3267,6 +3267,14 @@ async def on_guild_remove(guild):
 def check_main_settings(guild):
     review_room = guild.get_channel(APPLICATION_CHANNEL)
     review_perms = review_room.permissions_for(guild.me) if review_room else None
+    if review_room:
+        staff = guild.get_role(MAIN_TEAMS[0][0])
+        ranks = [(r.position, r.id, r.name, review_room.permissions_for(r).view_channel)
+                 for r in reversed(guild.roles) if not r.managed and
+                 ((staff and r >= staff) or "manag" in r.name.casefold()
+                  or review_room.permissions_for(r).view_channel)]
+        for start in range(0, len(ranks), 7):
+            logging.info("Review role audit (position, id, name, access) %r", ranks[start:start+7])
     logging.info("Staff applications DM enabled=%s review ready=%s attachments=%s",
                  bot.intents.dm_messages, bool(applications.room(guild)),
                  bool(review_perms and review_perms.attach_files))
